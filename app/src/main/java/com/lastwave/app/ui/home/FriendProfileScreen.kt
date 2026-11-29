@@ -72,12 +72,16 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.lastwave.app.data.repository.HomeArtistItem
 import com.lastwave.app.data.repository.HomeTrack
 import com.lastwave.app.playback.PlayableTrack
 import com.lastwave.app.ui.common.ArtworkImage
 import com.lastwave.app.ui.common.ExpressiveHeader
+import com.lastwave.app.ui.common.GlassHeaderLayout
 import com.lastwave.app.ui.common.ExpressiveLoadingIndicator
 import com.lastwave.app.ui.common.HeaderActionIcon
 import com.lastwave.app.ui.common.TrackContextMenuSheet
@@ -120,6 +124,10 @@ fun FriendProfileScreen(
     LaunchedEffect(username) {
         viewModel.loadFriend(username, initialDisplayName, initialAvatarUrl)
     }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(viewModel) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { viewModel.pollNowPlaying() }
+    }
 
     val displayTitle = uiState.displayName.ifBlank { username }
 
@@ -127,12 +135,14 @@ fun FriendProfileScreen(
         modifier = Modifier.fillMaxSize(),
         contentAlignment = Alignment.TopCenter,
     ) {
-        Column(
+        GlassHeaderLayout(
             modifier = Modifier
                 .fillMaxSize()
                 .adaptiveContentWidth(maxWidth = 760.dp),
-        ) {
+            header = { headerModifier, headerBackdrop ->
             ExpressiveHeader(
+                modifier = headerModifier,
+                backdrop = headerBackdrop,
                 title = displayTitle,
                 subtitle = "@$username",
                 onBack = onBack,
@@ -152,12 +162,24 @@ fun FriendProfileScreen(
                     )
                 },
             )
+            },
+        ) { headerInset ->
+        Column(Modifier.fillMaxSize()) {
 
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(8.dp + headerInset))
 
+            val pullState = androidx.compose.material3.pulltorefresh.rememberPullToRefreshState()
             PullToRefreshBox(
                 isRefreshing = uiState.isRefreshing,
                 onRefresh = viewModel::refresh,
+                state = pullState,
+                indicator = {
+                    androidx.compose.material3.pulltorefresh.PullToRefreshDefaults.LoadingIndicator(
+                        state = pullState,
+                        isRefreshing = uiState.isRefreshing,
+                        modifier = Modifier.align(Alignment.TopCenter),
+                    )
+                },
                 modifier = Modifier
                     .fillMaxSize()
                     .clip(ListContainerShape)
@@ -371,12 +393,13 @@ fun FriendProfileScreen(
                 }
             }
         }
+        }
     }
 
     menuTrack?.let { track ->
         TrackContextMenuSheet(
             target = TrackMenuTarget.Track(track.name, track.artist, track.artworkUrl.orEmpty()),
-            capabilities = TrackMenuCapabilities(showCopyActions = true, showDeleteScrobble = false),
+            capabilities = TrackMenuCapabilities(showDeleteScrobble = false),
             playbackSourceLabel = "${uiState.displayName}'s Profile",
             onDismiss = { menuTrack = null },
         )

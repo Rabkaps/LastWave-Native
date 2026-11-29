@@ -47,12 +47,14 @@ class MoodTileColorsTest {
             colours.surfaceBottom,
             colours.accent.copy(alpha = 0.06f).compositeOver(colours.surfaceTop),
         )) {
-            fun linear(value: Float): Double = if (value <= 0.04045f) value / 12.92
-                else ((value + 0.055) / 1.055).pow(2.4)
-            val luminance = 0.2126 * linear(surface.red) + 0.7152 * linear(surface.green) +
-                0.0722 * linear(surface.blue)
-            assertThat(1.05 / (luminance + 0.05)).isAtLeast(4.5)
+            assertThat(1.05 / (luminance(surface) + 0.05)).isAtLeast(4.5)
             assertThat(surface.alpha).isEqualTo(1f)
         }
+    }
+
+    private fun luminance(color: Color): Double {
+        fun linear(value: Float): Double = if (value <= 0.04045f) value / 12.92
+            else ((value + 0.055) / 1.055).pow(2.4)
+        return 0.2126 * linear(color.red) + 0.7152 * linear(color.green) + 0.0722 * linear(color.blue)
     }
 }

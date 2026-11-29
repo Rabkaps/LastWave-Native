@@ -1,7 +1,10 @@
 package com.lastwave.app.data.feed
 
 import androidx.compose.runtime.Immutable
+import android.content.Context
 import com.lastwave.app.data.artwork.ArtworkNormalizer
+import dagger.hilt.android.qualifiers.ApplicationContext
+import java.io.File
 import com.lastwave.app.util.ArtistHelper
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -24,22 +27,24 @@ import com.lastwave.app.data.podcast.PodcastShelf
 import com.lastwave.app.data.podcast.PodcastShow
 import com.lastwave.app.data.local.SettingsPreferences
 import com.lastwave.app.data.playlist.PlaylistRepository
+import com.lastwave.app.data.recommend.RecommendationRepository
 import com.lastwave.app.data.repository.HomeRepository
-import com.lastwave.app.data.repository.RelatedGraphRepository
+import com.lastwave.app.data.ytmusic.YtConnection
 import com.lastwave.app.data.ytmusic.YtMusicAuthManager
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
 import javax.inject.Singleton
 
 @Immutable
+@kotlinx.serialization.Serializable
 data class FeedQuickTile(
     val title: String,
     val subtitle: String? = null,
@@ -52,9 +57,11 @@ data class FeedQuickTile(
 )
 
 @Immutable
+@kotlinx.serialization.Serializable
 data class FeedMix(val title: String, val seed: YouTubeMusicTrack)
 
 @Immutable
+@kotlinx.serialization.Serializable
 data class FeedSectionData<T>(
     val title: String,
     val subtitle: String? = null,
@@ -62,6 +69,7 @@ data class FeedSectionData<T>(
 )
 
 @Immutable
+@kotlinx.serialization.Serializable
 data class FeedArtist(
     val name: String,
     val browseId: String? = null,
@@ -69,6 +77,7 @@ data class FeedArtist(
 )
 
 @Immutable
+@kotlinx.serialization.Serializable
 data class FeedAlbum(
     val title: String,
     val artist: String,
@@ -77,15 +86,19 @@ data class FeedAlbum(
 )
 
 @Immutable
+@kotlinx.serialization.Serializable
 data class FeedSpotlight(
     val artistName: String,
     val artworkUrl: String? = null,
     val browseId: String? = null,
     val description: String? = null,
     val topTrackTitle: String? = null,
+    /** Further spotlight artists for the pager; empty means a single card. */
+    val more: List<FeedSpotlight> = emptyList(),
 )
 
 @Immutable
+@kotlinx.serialization.Serializable
 data class FeedData(
     val isYtConnected: Boolean = false,
     val ytAccountName: String? = null,
@@ -116,34 +129,62 @@ data class FeedData(
     val podcastShows: List<PodcastShow> = emptyList(),
     val podcastShelfTitle: String? = null,
     val lastUpdatedMillis: Long = 0L,
-)
+) {
+    val hasContent: Boolean get() =
+        nativeShelves.any { it.items.isNotEmpty() } ||
+            quickTiles.isNotEmpty() || mixes.isNotEmpty() || topArtists.isNotEmpty() ||
+            quickPicks.isNotEmpty() || jumpBackIn.isNotEmpty() || recentAlbums.isNotEmpty() ||
+            heavyRotation.isNotEmpty() || ytLikedSongs.isNotEmpty() || ytRecentSongs.isNotEmpty() ||
+            (becauseYouListenTo?.items?.isNotEmpty() == true) || freshFinds.isNotEmpty() ||
+            spotlight != null || charts.isNotEmpty() || newReleases.isNotEmpty() || friends.isNotEmpty() ||
+            podcastShows.isNotEmpty()
+}
 
 @Singleton
 class FeedRepository @Inject constructor(
     private val innerTube: InnerTubeMusicApi,
-    private val relatedGraph: RelatedGraphRepository,
+    private val recommendationRepository: RecommendationRepository,
     private val homeRepository: HomeRepository,
     private val tasteProfileProvider: TasteProfileProvider,
     private val ytAuth: YtMusicAuthManager,
     private val playlistRepository: PlaylistRepository,
     private val podcastRepository: PodcastRepository,
     private val settingsPreferences: SettingsPreferences,
+    @ApplicationContext context: Context,
 ) {
-    private var cachedFeed: FeedData? = null
-    private var cachedKey: String? = null
+    @Volatile private var cached: Pair<String, FeedData>? = null
     private val artistEntityCache = ConcurrentHashMap<String, FeedArtist>()
+    private val diskFile = File(context.filesDir, "home_feed.json")
 
-    fun getCachedFeed(): FeedData? = cachedFeed
+    @kotlinx.serialization.Serializable
+    private class DiskFeed(val account: String, val feed: FeedData)
+
+    // The disk key leaves out cookies: they must not be written to a file, and they rotate.
+    private fun diskAccount(username: String?, connection: YtConnection) =
+        "${username.orEmpty()}|${connection.accountName}|${connection.channelHandle.orEmpty()}"
+
+    fun getCachedFeed(): FeedData? = cached?.second
+
+    /**
+     * The in-memory feed, else the last one saved to disk. Without the disk copy every cold
+     * start showed skeletons until the whole Home load finished (20-35 s on a weak connection).
+     */
+    suspend fun getCachedFeed(username: String?, connection: YtConnection): FeedData? =
+        cached?.takeIf { it.first.startsWith("${username.orEmpty()}|$connection|") }?.second
+            ?: withContext(Dispatchers.IO) {
+                runCatching { diskJson.decodeFromString(DiskFeed.serializer(), diskFile.readText()) }.getOrNull()
+                    ?.takeIf { it.account == diskAccount(username, connection) }?.feed
+            }
 
     suspend fun loadFeed(
         username: String?,
         onUpdate: (FeedData) -> Unit = {},
-    ): FeedData = coroutineScope {
+    ): FeedData = withContext(Dispatchers.Default) {
         val connectionPre = ytAuth.awaitLoadedConnection()
-        val podcastsEnabled = settingsPreferences.settings.first().podcastsEnabled
-        val cacheKey = "${username.orEmpty()}|$connectionPre|podcasts=$podcastsEnabled"
-        val previous = cachedFeed?.takeIf { cachedKey == cacheKey }
-        previous?.let(onUpdate)
+        val settingsSnapshot = settingsPreferences.settings.first()
+        val podcastsEnabled = settingsSnapshot.podcastsEnabled
+        val cacheKey = "${username.orEmpty()}|$connectionPre|podcasts=$podcastsEnabled|rec=${settingsSnapshot.recommendationSource.id}"
+        val previous = cached?.takeIf { it.first == cacheKey }?.second
         val random = kotlin.random.Random(System.nanoTime())
         val connection = connectionPre
         val isYtConnected = connection.isConnected
@@ -236,13 +277,24 @@ class FeedRepository @Inject constructor(
             } else emptyList()
         }
 
+        val homePage = homePageDef.await()
+        if (homePage.shelves.any { it.items.isNotEmpty() }) {
+            onUpdate((previous ?: FeedData()).copy(
+                isYtConnected = isYtConnected,
+                ytAccountName = connection.accountName.takeIf { isYtConnected },
+                userName = username,
+                nativeShelves = homePage.shelves,
+                homeChips = homePage.chips.ifEmpty { previous?.homeChips.orEmpty() },
+                homeContinuationToken = homePage.continuationToken ?: previous?.homeContinuationToken,
+            ))
+        }
+
         val releaseCandidates = newReleasesDef.await()
         val charts = chartsDef.await()
         val homePlaylists = homeMixesDef.await().filter {
             it.id.startsWith("PL") || it.id.startsWith("RD") || it.id.startsWith("OLAK") || it.id == "LM"
         }
         val homeSongs = homeSongsDef.await()
-        val homePage = homePageDef.await()
         val nativeShelves = homePage.shelves.ifEmpty {
             runCatching { innerTube.fetchHomeShelves() }.getOrDefault(emptyList())
         }
@@ -263,15 +315,15 @@ class FeedRepository @Inject constructor(
         // Guest/disconnected: local-first â€” liked + saved Room tracks plus
         // accountless public trending (homeSongs/charts). Account-only
         // shelves (ytLikedSongs) stay empty so the UI suppresses them.
-        val ytLikedSongs = ytTaste?.likedTracks.orEmpty().ifEmpty { previous?.ytLikedSongs.orEmpty() }
+        val ytLikedSongs = ytTaste?.likedTracks.orEmpty()
             .takeIf { isYtConnected } .orEmpty()
-        val ytRecentSongs = ytTaste?.recentTracks.orEmpty().ifEmpty { previous?.ytRecentSongs.orEmpty() }
+        val ytRecentSongs = ytTaste?.recentTracks.orEmpty()
             .takeIf { isYtConnected } .orEmpty()
         val ytQuickPicks = if (isYtConnected) {
-            ytTaste?.feedTracks.orEmpty().ifEmpty { homeSongs }.ifEmpty { previous?.quickPicks.orEmpty() }
+            ytTaste?.feedTracks.orEmpty().ifEmpty { homeSongs }
         } else {
             // Guest: local liked + public trending, never account-only.
-            (localQuickPicks + homeSongs).ifEmpty { previous?.quickPicks.orEmpty() }
+            localQuickPicks + homeSongs
         }
 
         val affinity = tasteProfile?.artistAffinity.orEmpty()
@@ -324,19 +376,25 @@ class FeedRepository @Inject constructor(
             YouTubeMusicTrack(it.youtubeVideoIdOrNull().orEmpty(), it.name, it.artist, it.album, it.artworkUrl)
         }
 
+        val spotifySeeds = recommendationRepository.isSpotifyActive()
         val discoverySeeds = (ytLikedSongs + ytRecentSongs + regularPicks + localQuickPicks)
             .filter { it.videoId.isNotBlank() }
             .shuffled(random)
             .distinctBy { ArtistHelper.primaryArtist(it.artist).lowercase() }
-            .take(3)
+            .take(if (spotifySeeds) 1 else 3)
         val discoveryDef = async(Dispatchers.IO) {
             discoverySeeds.map { seed ->
                 async {
                     try {
-                        relatedGraph.relatedFor(seed.videoId, limit = 30, prefetchStreams = false)
-                    } catch (cancellation: CancellationException) {
-                        throw cancellation
+                        recommendationRepository.relatedFor(
+                            seedVideoId = seed.videoId,
+                            title = seed.title,
+                            artist = seed.artist,
+                            limit = 30,
+                            durationSeconds = seed.durationSeconds,
+                        )
                     } catch (_: Exception) {
+                        ensureActive()
                         emptyList()
                     }
                 }
@@ -386,7 +444,10 @@ class FeedRepository @Inject constructor(
         // Discovery: blends fresh picks over the familiar ones once the
         // round-trips land, and feeds Fresh Finds / Mixes below. It overlaps
         // with the artist fetches that follow instead of blocking paint.
-        val discoveryBatches = withTimeoutOrNull(3000L) { discoveryDef.await() } ?: emptyList()
+        val discoveryBatches = withTimeoutOrNull(3000L) { discoveryDef.await() } ?: run {
+            discoveryDef.cancel()
+            emptyList()
+        }
         val discoveryResults = discoverySeeds.zip(
             if (discoveryBatches.size == discoverySeeds.size) discoveryBatches else List(discoverySeeds.size) { emptyList<YouTubeMusicTrack>() }
         )
@@ -490,7 +551,6 @@ class FeedRepository @Inject constructor(
         }.awaitAll()
 
         val newReleases = (matchedReleases.ifEmpty { releaseCandidates })
-            .ifEmpty { previous?.newReleases.orEmpty() }
             .distinctBy { it.id }.take(15)
 
         val familiarIds = (ytLikedSongs + ytRecentSongs + regularPicks).mapTo(mutableSetOf()) { it.videoId }
@@ -611,7 +671,7 @@ class FeedRepository @Inject constructor(
         val lastFmArtByKey = lastFmTopAlbums.associate { top ->
             "${top.artist.trim().lowercase()}_${top.name.trim().lowercase()}" to top.artworkUrl
         }
-        val ytRealAlbums = topArtists
+        val ytRealAlbumsDef = async(Dispatchers.IO) { topArtists
             .filter { !it.browseId.isNullOrBlank() }
             .take(6)
             .map { artist ->
@@ -642,10 +702,10 @@ class FeedRepository @Inject constructor(
                             }
                     }
                 }
-            }.awaitAll().flatten()
+            }.awaitAll().flatten() }
         // Last.fm top albums â†’ strict YT Music verification. No exact
         // title+artist MPRE match = dropped, never guessed.
-        val lastFmRealAlbums = lastFmTopAlbums
+        val lastFmRealAlbumsDef = async(Dispatchers.IO) { lastFmTopAlbums
             .filter { it.name.isNotBlank() && it.artist.isNotBlank() }
             .distinctBy { "${it.artist.trim().lowercase()}_${it.name.trim().lowercase()}" }
             .take(20)
@@ -672,8 +732,8 @@ class FeedRepository @Inject constructor(
                         )
                     }
                 }
-            }.awaitAll().filterNotNull()
-        val recentAlbums = blend(ytRealAlbums, lastFmRealAlbums)
+            }.awaitAll().filterNotNull() }
+        val recentAlbums = blend(ytRealAlbumsDef.await(), lastFmRealAlbumsDef.await())
             .distinctBy { "${it.artist.trim().lowercase()}_${it.title.trim().lowercase()}" }
             .filter { !it.browseId.isNullOrBlank() }
             // Cover-art backfill: a card without a real cover is dropped, so
@@ -693,29 +753,26 @@ class FeedRepository @Inject constructor(
             }.awaitAll()
             .filter { ArtworkNormalizer.isRealImage(it.artworkUrl) }
             .take(12)
-            .ifEmpty {
-                previous?.recentAlbums.orEmpty()
-                    .filter { !it.browseId.isNullOrBlank() && ArtworkNormalizer.isRealImage(it.artworkUrl) }
-                    .take(12)
-            }
 
         val topSpotlightArtist = topArtists.filterNot { it.name == previous?.spotlight?.artistName }
             .randomOrNull(random) ?: topArtists.firstOrNull()
-        val spotlight = if (topSpotlightArtist != null) {
-            val topTrackTitle = heavyRotation
-                .firstOrNull { it.artist.equals(topSpotlightArtist.name, ignoreCase = true) }
+        fun spotlightFor(artist: FeedArtist) = FeedSpotlight(
+            artistName = artist.name,
+            artworkUrl = artist.artworkUrl,
+            browseId = artist.browseId,
+            description = "Spotlight Artist",
+            topTrackTitle = heavyRotation
+                .firstOrNull { it.artist.equals(artist.name, ignoreCase = true) }
                 ?.name
                 ?: artistSignalTracks
-                    .firstOrNull { it.artist.equals(topSpotlightArtist.name, ignoreCase = true) }
-                    ?.title
-            FeedSpotlight(
-                artistName = topSpotlightArtist.name,
-                artworkUrl = topSpotlightArtist.artworkUrl,
-                browseId = topSpotlightArtist.browseId,
-                description = "Spotlight Artist",
-                topTrackTitle = topTrackTitle,
+                    .firstOrNull { it.artist.equals(artist.name, ignoreCase = true) }
+                    ?.title,
+        )
+        val spotlight = topSpotlightArtist?.let { first ->
+            spotlightFor(first).copy(
+                more = topArtists.filterNot { it.name == first.name }.shuffled(random).take(4).map(::spotlightFor),
             )
-        } else null
+        }
 
         val topArtist = topArtistNames.firstOrNull()
         // Affinity-weighted radio seed: the strongest known artist among
@@ -746,7 +803,13 @@ class FeedRepository @Inject constructor(
             ?.takeIf { it.isNotEmpty() }
             ?: radioSeed?.takeIf { it.videoId.isNotBlank() }?.let { seed ->
                 try {
-                    relatedGraph.relatedFor(seed.videoId, limit = 15, prefetchStreams = false)
+                    recommendationRepository.relatedFor(
+                        seedVideoId = seed.videoId,
+                        title = seed.title,
+                        artist = seed.artist,
+                        limit = 15,
+                        durationSeconds = seed.durationSeconds,
+                    )
                 } catch (cancellation: CancellationException) {
                     throw cancellation
                 } catch (_: Exception) {
@@ -872,9 +935,19 @@ class FeedRepository @Inject constructor(
             lastUpdatedMillis = System.currentTimeMillis(),
         )
         ensureActive()
-        cachedFeed = result
-        cachedKey = cacheKey
+        cached = cacheKey to result
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val tmp = File(diskFile.path + ".tmp")
+                tmp.writeText(diskJson.encodeToString(DiskFeed.serializer(), DiskFeed(diskAccount(username, connectionPre), result)))
+                tmp.renameTo(diskFile)
+            }
+        }
         result
+    }
+
+    private companion object {
+        val diskJson = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
     }
 
 }

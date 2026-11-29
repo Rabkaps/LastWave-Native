@@ -39,6 +39,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Dns
@@ -57,8 +58,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import com.lastwave.app.ui.common.ExpressiveInlineLoadingIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -103,6 +104,7 @@ import com.lastwave.app.data.jam.JamRepository
 import com.lastwave.app.data.jam.ParticipantPayload
 import com.lastwave.app.ui.common.ArtworkImage
 import com.lastwave.app.ui.common.ExpressiveHeader
+import com.lastwave.app.ui.common.GlassHeaderLayout
 import com.lastwave.app.ui.common.HeaderActionIcon
 import com.lastwave.app.ui.common.PredictiveBackScreen
 import com.lastwave.app.ui.common.adaptiveContentWidth
@@ -124,6 +126,18 @@ fun JamScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val chatMessages by viewModel.chatMessages.collectAsStateWithLifecycle()
+    val notice by viewModel.notice.collectAsStateWithLifecycle()
+    val cooldownUntil by viewModel.cooldownUntilMs.collectAsStateWithLifecycle()
+    val roomCounts by viewModel.roomCounts.collectAsStateWithLifecycle()
+    val locked = cooldownUntil > 0L
+    // Refresh the "N listening" counts while on the join screen.
+    LaunchedEffect(uiState.isConnected) {
+        while (!uiState.isConnected) {
+            viewModel.refreshRoomCounts()
+            kotlinx.coroutines.delay(15_000L)
+        }
+    }
+    var replyTo by remember { mutableStateOf<ChatMessagePayload?>(null) }
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
 
@@ -157,15 +171,17 @@ fun JamScreen(
                 .navigationBarsPadding(),
             contentAlignment = Alignment.TopCenter,
         ) {
-            Column(
+            GlassHeaderLayout(
                 modifier = Modifier
                     .fillMaxSize()
                     .adaptiveContentWidth(maxWidth = 860.dp),
-            ) {
+                header = { headerModifier, headerBackdrop ->
                 // Top Header with live status badge
                 ExpressiveHeader(
+                    modifier = headerModifier,
+                    backdrop = headerBackdrop,
                     title = "Jam",
-                    subtitle = if (uiState.isConnected) "Room ${uiState.roomCode}" else "Listen together in real time",
+                    subtitle = if (uiState.isConnected) (uiState.roomName.ifEmpty { "Room ${uiState.roomCode}" }) else "Listen together in real time",
                     onBack = onBack,
                     actions = {
                         if (uiState.isConnected) {
@@ -210,6 +226,9 @@ fun JamScreen(
                         }
                     },
                 )
+                },
+            ) { headerInset ->
+            Column(Modifier.fillMaxSize()) {
 
                 // ==========================================
                 // DISCONNECTED / SETUP VIEW (Simple & Minimal)
@@ -220,6 +239,7 @@ fun JamScreen(
                             .fillMaxSize()
                             .verticalScroll(rememberScrollState())
                             .imePadding()
+                            .padding(top = headerInset)
                             .padding(horizontal = 20.dp, vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
@@ -288,6 +308,15 @@ fun JamScreen(
 
                         // Mode Specific Form
                         if (setupModeIndex == 0) {
+                            // ALWAYS-ON ROOMS (INDIA / WORLD)
+                            JamStationsList(
+                                accent = jamAccent,
+                                onAccent = onJamAccent,
+                                enabled = !uiState.isConnecting,
+                                onJoin = { viewModel.joinJamSession(it) },
+                                counts = roomCounts,
+                            )
+
                             // JOIN ROOM FORM
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -319,7 +348,7 @@ fun JamScreen(
                                     onClick = {
                                         val clip = clipboard.getText()?.text?.trim()
                                         if (!clip.isNullOrBlank()) {
-                                            val cleanCode = clip.substringAfter("code=").take(8).uppercase()
+                                            val cleanCode = com.lastwave.app.data.jam.parseJamCode(clip).take(8)
                                             viewModel.setPendingCode(cleanCode)
                                         }
                                     },
@@ -333,7 +362,7 @@ fun JamScreen(
                             Button(
                                 onClick = { viewModel.joinJamSession() },
                                 enabled = !uiState.isConnecting && uiState.pendingInputCode.isNotBlank(),
-                                shape = RoundedCornerShape(14.dp),
+                                shapes = ButtonDefaults.shapes(shape = RoundedCornerShape(14.dp)),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = jamAccent,
                                     contentColor = onJamAccent,
@@ -343,7 +372,7 @@ fun JamScreen(
                                     .height(50.dp),
                             ) {
                                 if (uiState.isConnecting) {
-                                    CircularProgressIndicator(modifier = Modifier.size(20.dp), color = onJamAccent, strokeWidth = 2.5.dp)
+                                    ExpressiveInlineLoadingIndicator(size = 20.dp, color = onJamAccent)
                                     Spacer(modifier = Modifier.width(10.dp))
                                     Text("Connecting...", fontWeight = FontWeight.Bold)
                                 } else {
@@ -397,7 +426,7 @@ fun JamScreen(
                             Button(
                                 onClick = { viewModel.startJamSession() },
                                 enabled = !uiState.isConnecting,
-                                shape = RoundedCornerShape(14.dp),
+                                shapes = ButtonDefaults.shapes(shape = RoundedCornerShape(14.dp)),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = jamAccent,
                                     contentColor = onJamAccent,
@@ -407,7 +436,7 @@ fun JamScreen(
                                     .height(50.dp),
                             ) {
                                 if (uiState.isConnecting) {
-                                    CircularProgressIndicator(modifier = Modifier.size(20.dp), color = onJamAccent, strokeWidth = 2.5.dp)
+                                    ExpressiveInlineLoadingIndicator(size = 20.dp, color = onJamAccent)
                                     Spacer(modifier = Modifier.width(10.dp))
                                     Text("Creating...", fontWeight = FontWeight.Bold)
                                 } else {
@@ -485,7 +514,7 @@ fun JamScreen(
                     // ==========================================
                     // ACTIVE JAM ROOM VIEW (Simple & Minimal)
                     // ==========================================
-                    Column(modifier = Modifier.fillMaxSize()) {
+                    Column(modifier = Modifier.fillMaxSize().padding(top = headerInset)) {
                         // Sleek Segmented Pill Tab Selector
                         Row(
                             modifier = Modifier
@@ -527,11 +556,19 @@ fun JamScreen(
                             }
                         }
 
+                        JamNoticeBanner(
+                            notice = notice,
+                            onDismiss = viewModel::clearNotice,
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                        )
+
                         // ==========================================
                         // TAB 0: CONTROLS (Pure, Focused Player)
                         // ==========================================
                         if (selectedTabIndex == 0) {
                             val canControl = uiState.isHost || uiState.roomMode == JamProtocolConstants.MODE_COLLABORATIVE
+                            // Resuming is always allowed; only pausing is locked during the cooldown.
+                            val canPlayPause = canControl && !(locked && uiState.isPlaying)
 
                             Column(
                                 modifier = Modifier
@@ -588,14 +625,15 @@ fun JamScreen(
                                 // Minimal Timeline Seek Slider
                                 var isDraggingSlider by remember { mutableStateOf(false) }
                                 var sliderPosition by remember { mutableFloatStateOf(0f) }
+                                val jamProgress by viewModel.progress.collectAsStateWithLifecycle()
 
-                                LaunchedEffect(uiState.currentPositionMs) {
+                                LaunchedEffect(jamProgress.positionMs) {
                                     if (!isDraggingSlider) {
-                                        sliderPosition = uiState.currentPositionMs.toFloat()
+                                        sliderPosition = jamProgress.positionMs.toFloat()
                                     }
                                 }
 
-                                val maxDuration = uiState.durationMs.coerceAtLeast(1L).toFloat()
+                                val maxDuration = jamProgress.durationMs.coerceAtLeast(1L).toFloat()
                                 Slider(
                                     value = sliderPosition.coerceIn(0f, maxDuration),
                                     onValueChange = {
@@ -607,7 +645,7 @@ fun JamScreen(
                                         viewModel.seekTo(sliderPosition.toLong())
                                     },
                                     valueRange = 0f..maxDuration,
-                                    enabled = canControl && uiState.durationMs > 0L,
+                                    enabled = canControl && jamProgress.durationMs > 0L,
                                     colors = SliderDefaults.colors(
                                         thumbColor = jamAccent,
                                         activeTrackColor = jamAccent,
@@ -629,7 +667,7 @@ fun JamScreen(
                                         fontFamily = FontFamily.Monospace,
                                     )
                                     Text(
-                                        text = formatMs(uiState.durationMs),
+                                        text = formatMs(jamProgress.durationMs),
                                         fontSize = 12.sp,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         fontFamily = FontFamily.Monospace,
@@ -646,7 +684,7 @@ fun JamScreen(
                                 ) {
                                     IconButton(
                                         onClick = { viewModel.skipPrevious() },
-                                        enabled = canControl,
+                                        enabled = canControl && !locked,
                                         modifier = Modifier.size(50.dp),
                                     ) {
                                         Icon(
@@ -663,8 +701,8 @@ fun JamScreen(
                                         modifier = Modifier
                                             .size(64.dp)
                                             .clip(CircleShape)
-                                            .clickable(enabled = canControl) { viewModel.togglePlayback() },
-                                        color = if (canControl) jamAccent else jamAccent.copy(alpha = 0.4f),
+                                            .clickable(enabled = canPlayPause) { viewModel.togglePlayback() },
+                                        color = if (canPlayPause) jamAccent else jamAccent.copy(alpha = 0.4f),
                                         shape = CircleShape,
                                         shadowElevation = 2.dp,
                                     ) {
@@ -682,7 +720,7 @@ fun JamScreen(
 
                                     IconButton(
                                         onClick = { viewModel.skipNext() },
-                                        enabled = canControl,
+                                        enabled = canControl && !locked,
                                         modifier = Modifier.size(50.dp),
                                     ) {
                                         Icon(
@@ -694,6 +732,8 @@ fun JamScreen(
                                     }
                                 }
 
+                                JamCooldownHint(cooldownUntil, Modifier.padding(top = 8.dp))
+
                                 Spacer(modifier = Modifier.height(24.dp))
 
                                 // Mode Chip (Tap to toggle if host)
@@ -702,7 +742,7 @@ fun JamScreen(
                                     color = jamAccentContainer,
                                     modifier = Modifier
                                         .clip(CircleShape)
-                                        .clickable(enabled = uiState.isHost) {
+                                        .clickable(enabled = uiState.isHost && !uiState.isRadio) {
                                             val newMode = if (uiState.roomMode == JamProtocolConstants.MODE_COLLABORATIVE)
                                                 JamProtocolConstants.MODE_HOST_ONLY else JamProtocolConstants.MODE_COLLABORATIVE
                                             viewModel.changeActiveRoomMode(newMode)
@@ -720,16 +760,26 @@ fun JamScreen(
                                                 .background(liveGreen)
                                         )
                                         Text(
-                                            text = if (uiState.roomMode == JamProtocolConstants.MODE_COLLABORATIVE)
-                                                "Collaborative \u2022 Anyone can control"
-                                            else
-                                                "Host Only \u2022 Only host controls",
+                                            text = when {
+                                                uiState.isRadio && uiState.stationAuto -> "Live station \u2022 Auto radio"
+                                                uiState.isRadio -> "Live station \u2022 Admin in control"
+                                                uiState.roomMode == JamProtocolConstants.MODE_COLLABORATIVE -> "Collaborative \u2022 Anyone can control"
+                                                else -> "Host Only \u2022 Only host controls"
+                                            },
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.Medium,
                                             color = onJamAccentContainer,
                                         )
                                     }
                                 }
+
+                                Spacer(modifier = Modifier.height(24.dp))
+
+                                JamUpNext(
+                                    queue = uiState.queue,
+                                    isAdmin = uiState.isMainHost,
+                                    accent = jamAccent,
+                                )
                             }
                         }
 
@@ -768,7 +818,7 @@ fun JamScreen(
                                         }
                                     } else {
                                         items(chatMessages, key = { it.id.ifEmpty { it.timestamp.toString() + it.userId } }) { msg ->
-                                            val isMe = msg.userName == uiState.pendingDisplayName
+                                            val isMe = msg.userId == uiState.myUserId
                                             Column(
                                                 modifier = Modifier.fillMaxWidth(),
                                                 horizontalAlignment = if (isMe) Alignment.End else Alignment.Start,
@@ -793,25 +843,48 @@ fun JamScreen(
                                                     }
                                                 }
                                                 Spacer(modifier = Modifier.height(2.dp))
-                                                Surface(
-                                                    shape = RoundedCornerShape(
-                                                        topStart = 14.dp,
-                                                        topEnd = 14.dp,
-                                                        bottomStart = if (isMe) 14.dp else 2.dp,
-                                                        bottomEnd = if (isMe) 2.dp else 14.dp,
-                                                    ),
-                                                    color = if (isMe) jamAccent else MaterialTheme.colorScheme.surfaceVariant,
-                                                ) {
-                                                    Text(
-                                                        text = msg.text,
-                                                        fontSize = 14.sp,
-                                                        color = if (isMe) onJamAccent else MaterialTheme.colorScheme.onSurface,
-                                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                                                    )
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    if (isMe) {
+                                                        IconButton(onClick = { replyTo = msg }, modifier = Modifier.size(32.dp)) {
+                                                            Icon(Icons.AutoMirrored.Filled.Reply, contentDescription = "Reply", modifier = Modifier.size(16.dp))
+                                                        }
+                                                    }
+                                                    Surface(
+                                                        shape = RoundedCornerShape(
+                                                            topStart = 14.dp,
+                                                            topEnd = 14.dp,
+                                                            bottomStart = if (isMe) 14.dp else 2.dp,
+                                                            bottomEnd = if (isMe) 2.dp else 14.dp,
+                                                        ),
+                                                        color = if (isMe) jamAccent else MaterialTheme.colorScheme.surfaceVariant,
+                                                        modifier = Modifier.weight(1f, fill = false),
+                                                    ) {
+                                                        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
+                                                            msg.replyTo?.let { ReplyQuote(it, if (isMe) onJamAccent else jamAccent) }
+                                                            Text(
+                                                                text = msg.text,
+                                                                fontSize = 14.sp,
+                                                                color = if (isMe) onJamAccent else MaterialTheme.colorScheme.onSurface,
+                                                            )
+                                                        }
+                                                    }
+                                                    if (!isMe) {
+                                                        IconButton(onClick = { replyTo = msg }, modifier = Modifier.size(32.dp)) {
+                                                            Icon(Icons.AutoMirrored.Filled.Reply, contentDescription = "Reply", modifier = Modifier.size(16.dp))
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
                                     }
+                                }
+
+                                replyTo?.let { target ->
+                                    ReplyPreviewBar(
+                                        message = target,
+                                        accent = jamAccent,
+                                        onCancel = { replyTo = null },
+                                    )
                                 }
 
                                 // Minimalist floating pill chat input
@@ -838,8 +911,9 @@ fun JamScreen(
                                             keyboardActions = KeyboardActions(
                                                 onSend = {
                                                     if (chatInputText.isNotBlank()) {
-                                                        viewModel.sendChat(chatInputText)
+                                                        viewModel.sendChat(chatInputText, replyTo?.id)
                                                         chatInputText = ""
+                                                        replyTo = null
                                                     }
                                                 }
                                             ),
@@ -855,8 +929,9 @@ fun JamScreen(
                                                 .clip(CircleShape)
                                                 .clickable {
                                                     if (chatInputText.isNotBlank()) {
-                                                        viewModel.sendChat(chatInputText)
+                                                        viewModel.sendChat(chatInputText, replyTo?.id)
                                                         chatInputText = ""
+                                                        replyTo = null
                                                     }
                                                 },
                                             shape = CircleShape,
@@ -891,7 +966,7 @@ fun JamScreen(
                                 Spacer(modifier = Modifier.height(12.dp))
 
                                 Text(
-                                    text = "ROOM CODE",
+                                    text = if (uiState.roomName.isEmpty()) "ROOM CODE" else "${uiState.roomName.uppercase()} · ROOM CODE",
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -978,7 +1053,11 @@ fun JamScreen(
 
                                     if (uiState.isHost) {
                                         Text(
-                                            text = "You are Host",
+                                            text = when {
+                                                uiState.isRadio -> "You are the station admin"
+                                                uiState.isMainHost -> "You are Host"
+                                                else -> "You are Co-host"
+                                            },
                                             fontSize = 12.sp,
                                             color = jamAccent,
                                             fontWeight = FontWeight.Bold,
@@ -1023,7 +1102,7 @@ fun JamScreen(
                                             Spacer(modifier = Modifier.width(12.dp))
 
                                             Text(
-                                                text = p.name + if (p.name == uiState.pendingDisplayName) " (You)" else "",
+                                                text = p.name + if (p.userId == uiState.myUserId) " (You)" else "",
                                                 fontWeight = FontWeight.SemiBold,
                                                 fontSize = 14.sp,
                                                 modifier = Modifier.weight(1f),
@@ -1031,7 +1110,7 @@ fun JamScreen(
 
                                             if (p.isHost) {
                                                 Text(
-                                                    text = "HOST",
+                                                    text = roleBadge(p, uiState.isRadio),
                                                     color = jamAccent,
                                                     fontSize = 10.sp,
                                                     fontWeight = FontWeight.ExtraBold,
@@ -1041,6 +1120,17 @@ fun JamScreen(
                                                         .padding(horizontal = 6.dp, vertical = 3.dp),
                                                 )
                                             }
+                                            HostActionButton(
+                                                participant = p,
+                                                myUserId = uiState.myUserId,
+                                                isMainHost = uiState.isMainHost,
+                                                coHostId = uiState.coHostId,
+                                                accent = jamAccent,
+                                                onGrant = viewModel::grantHost,
+                                                onRevoke = viewModel::revokeHost,
+                                                isRadio = uiState.isRadio,
+                                                onMakeAdmin = viewModel::makeAdmin,
+                                            )
                                         }
                                     }
                                 }
@@ -1065,6 +1155,7 @@ fun JamScreen(
                         }
                     }
                 }
+            }
             }
         }
     }

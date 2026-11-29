@@ -49,6 +49,39 @@ object BotGuardTokenGenerator {
     private const val REQUEST_KEY = "O43z0dpjhgX20SCx4KAo"
     private const val JS_BRIDGE = "BotGuardBridge"
 
+    // The jnn endpoints are a gRPC-web API keyed by the YouTube web player's
+    // public API key. Without these headers Create answers {"error": ...},
+    // so the engine never armed and was rebuilt (and torn down) every song.
+    private const val GOOGLE_API_KEY = "AIzaSyDyT5W0Jh49F30Pqqtyfdf7pDLFKLJoAnw"
+    private const val DESKTOP_USER_AGENT =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+            "Chrome/131.0.0.0 Safari/537.36"
+    private val JSPB = "application/json+protobuf".toMediaType()
+
+    /** Delay between blanking a retired WebView and destroying it. */
+    private const val WEBVIEW_DESTROY_DELAY_MS = 500L
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private class BotGuardHttpException(val code: Int, endpoint: String) :
+        java.io.IOException("$endpoint answered HTTP $code")
+
+    /** One jnn call with the headers the API requires; non-200 is an error, never a body to parse. */
+    private fun callBotGuardApi(url: String, body: String, endpoint: String): String {
+        val request = Request.Builder()
+            .url(url)
+            .post(body.toRequestBody(JSPB))
+            .header("Content-Type", "application/json+protobuf")
+            .header("Accept", "application/json")
+            .header("x-goog-api-key", GOOGLE_API_KEY)
+            .header("x-user-agent", "grpc-web-javascript/0.1")
+            .header("User-Agent", DESKTOP_USER_AGENT)
+            .build()
+        return httpClient.newCall(request).execute().use { response ->
+            if (response.code != 200) throw BotGuardHttpException(response.code, endpoint)
+            response.body?.string().orEmpty()
+        }
+    }
+
     // A cold start must fit: WebView boot + Create HTTPS call + JS BotGuard +
     // GenerateIT call + minter creation, strictly serial. The old 1.5s budget
     // was physically impossible on anything but a warm cache + fast network,
@@ -197,7 +230,12 @@ object BotGuardTokenGenerator {
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Throwable) {
-                recordBootstrapFailure()
+                // A refused or unrecognised challenge is a fact about the API
+                // right now, not one unlucky song: retrying it only rebuilds a
+                // WebView per track, which is the churn that crashed the app.
+                val refusedOutright = error is ChallengeFormatException ||
+                    (error is BotGuardHttpException && error.code in 400..499)
+                recordBootstrapFailure(refusedOutright)
                 throw error
             }
         }
@@ -206,9 +244,9 @@ object BotGuardTokenGenerator {
     }
 
     /** Mutex-guarded: only called from [getOrCreateEngine]'s locked section. */
-    private fun recordBootstrapFailure() {
+    private fun recordBootstrapFailure(refusedOutright: Boolean = false) {
         consecutiveBootstrapFailures++
-        if (consecutiveBootstrapFailures >= BOOTSTRAP_FAILURE_THRESHOLD &&
+        if ((refusedOutright || consecutiveBootstrapFailures >= BOOTSTRAP_FAILURE_THRESHOLD) &&
             System.currentTimeMillis() >= bootstrapCooldownUntilMs
         ) {
             bootstrapCooldownUntilMs = System.currentTimeMillis() + BOOTSTRAP_COOLDOWN_MS
@@ -221,6 +259,26 @@ object BotGuardTokenGenerator {
                         "(playback continues via fallback resolvers)",
                 )
             }
+        }
+    }
+
+    /**
+     * Drops the headless WebView engine (tens of MB of in-process Chromium)
+     * when Android reports memory pressure while LastWave sits in the
+     * background. The next mint rebuilds it on demand, exactly like after
+     * expiry. Never touches an engine another call is using: waits for the
+     * mutex.
+     */
+    suspend fun releaseForMemoryPressure() {
+        mutex.withLock {
+            val current = engine ?: return
+            withContext(Dispatchers.Main) { current.close() }
+            engine = null
+            engineSessionId = null
+            cachedSessionToken = null
+            engineReady = false
+            playerTokenCache.evictAll()
+            Log.i(TAG, "BotGuard engine released for memory pressure")
         }
     }
 
@@ -243,7 +301,21 @@ object BotGuardTokenGenerator {
         private val pendingMints = ConcurrentHashMap<String, CompletableDeferred<String>>()
         @Volatile private var expiresAtMs: Long = System.currentTimeMillis() + 50 * 60 * 1000L
 
-        val isExpired: Boolean get() = System.currentTimeMillis() > expiresAtMs
+        /** Expired, closed, or its renderer died: never reuse, rebuild instead. */
+        val isExpired: Boolean get() = closed.get() || System.currentTimeMillis() > expiresAtMs
+
+        /**
+         * The WebView renderer crashed or was reclaimed under memory pressure.
+         * Without handling this, Android kills the whole app process.
+         * Fail anything waiting and drop the dead WebView; the next mint
+         * rebuilds a fresh engine.
+         */
+        @MainThread
+        fun onRendererGone() {
+            Log.w(TAG, "BotGuard WebView renderer gone; engine will be rebuilt on demand")
+            readyDeferred.completeExceptionally(IllegalStateException("BotGuard renderer gone"))
+            close()
+        }
 
         fun startBootstrap() {
             scope.launch {
@@ -252,6 +324,7 @@ object BotGuardTokenGenerator {
                         webView.context.assets.open("po_token.html").bufferedReader().use { it.readText() }
                     }
                     val patched = html.replaceFirst("</script>", "\n$JS_BRIDGE.onPageLoaded()</script>")
+                    if (closed.get()) return@runCatching
                     webView.loadDataWithBaseURL("https://www.youtube.com", patched, "text/html", "utf-8", null)
                 }.onFailure { error ->
                     Log.e(TAG, "BotGuard bootstrap failed", error)
@@ -264,12 +337,11 @@ object BotGuardTokenGenerator {
         fun onPageLoaded() {
             scope.launch(Dispatchers.IO) {
                 runCatching {
-                    val requestBody = "[ \"$REQUEST_KEY\" ]".toRequestBody("application/json".toMediaType())
-                    val request = Request.Builder().url(CREATE_URL).post(requestBody).build()
-                    val response = httpClient.newCall(request).execute().use { it.body?.string().orEmpty() }
+                    val response = callBotGuardApi(CREATE_URL, "[ \"$REQUEST_KEY\" ]", "Create")
                     val challengeJson = parseCreateChallenge(response)
 
                     withContext(Dispatchers.Main) {
+                        if (closed.get()) return@withContext
                         webView.evaluateJavascript(
                             """
                             try {
@@ -297,13 +369,16 @@ object BotGuardTokenGenerator {
             scope.launch(Dispatchers.IO) {
                 runCatching {
                     val safeResponse = botguardResponse.replace("\\", "\\\\").replace("\"", "\\\"")
-                    val requestBody = "[ \"$REQUEST_KEY\", \"$safeResponse\" ]".toRequestBody("application/json".toMediaType())
-                    val request = Request.Builder().url(GENERATE_IT_URL).post(requestBody).build()
-                    val response = httpClient.newCall(request).execute().use { it.body?.string().orEmpty() }
+                    val response = callBotGuardApi(
+                        GENERATE_IT_URL,
+                        "[ \"$REQUEST_KEY\", \"$safeResponse\" ]",
+                        "GenerateIT",
+                    )
                     val (tokenU8, lifetimeSec) = parseIntegrityToken(response)
                     expiresAtMs = System.currentTimeMillis() + (lifetimeSec - 300L) * 1000L
 
                     withContext(Dispatchers.Main) {
+                        if (closed.get()) return@withContext
                         webView.evaluateJavascript(
                             """
                             try {
@@ -336,6 +411,9 @@ object BotGuardTokenGenerator {
         }
 
         suspend fun mint(identifier: String): String = withContext(Dispatchers.Main) {
+            // Another caller may have replaced (closed) this engine meanwhile;
+            // never drive a destroyed WebView.
+            if (closed.get()) throw IllegalStateException("BotGuard engine closed")
             // computeIfAbsent so two concurrent mints for the same identifier
             // share one deferred instead of the second orphaning the first
             // (which used to leave an awaiter hanging until its outer timeout).
@@ -386,9 +464,17 @@ object BotGuardTokenGenerator {
                 }
                 pendingMints.clear()
                 runCatching { scope.cancel() }
-                webView.stopLoading()
-                webView.removeJavascriptInterface(JS_BRIDGE)
-                webView.destroy()
+                // Torn down on the main thread, with destroy() a moment later:
+                // close() is reached from a failing bootstrap while the page's
+                // own bridge call and Chromium's IO threads are still unwinding,
+                // and destroying the WebView under them crashed the whole app
+                // natively inside libwebviewchromium a few seconds into a song.
+                mainHandler.post {
+                    runCatching { webView.stopLoading() }
+                    runCatching { webView.removeJavascriptInterface(JS_BRIDGE) }
+                    runCatching { webView.loadUrl("about:blank") }
+                    mainHandler.postDelayed({ runCatching { webView.destroy() } }, WEBVIEW_DESTROY_DELAY_MS)
+                }
             }
         }
 
@@ -409,9 +495,22 @@ object BotGuardTokenGenerator {
                 val webView = WebView(context.applicationContext).apply {
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
-                    webViewClient = WebViewClient()
+                    // The same browser identity the jnn requests present.
+                    settings.userAgentString = DESKTOP_USER_AGENT
                 }
                 val engine = BotGuardEngine(webView, readyDeferred)
+                webView.webViewClient = object : WebViewClient() {
+                    // Returning true keeps the app alive when the headless
+                    // renderer dies (crash or low-memory kill); the default
+                    // (false) makes the framework kill the whole process.
+                    override fun onRenderProcessGone(
+                        view: WebView?,
+                        detail: android.webkit.RenderProcessGoneDetail?,
+                    ): Boolean {
+                        runCatching { engine.onRendererGone() }
+                        return true
+                    }
+                }
                 webView.addJavascriptInterface(engine, JS_BRIDGE)
                 engine.startBootstrap()
                 try {

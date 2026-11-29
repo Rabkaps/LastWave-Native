@@ -4,9 +4,7 @@ import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -51,6 +49,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -66,6 +65,7 @@ import com.lastwave.app.playback.PlayableTrack
 import com.lastwave.app.ui.common.ArtworkImage
 import com.lastwave.app.ui.common.ExpressiveGroupTrackRow
 import com.lastwave.app.ui.common.ExpressiveHeader
+import com.lastwave.app.ui.common.GlassHeaderLayout
 import com.lastwave.app.ui.common.ExpressiveInlineLoadingIndicator
 import com.lastwave.app.ui.common.GroupGap
 import com.lastwave.app.ui.common.GroupPosition
@@ -76,6 +76,7 @@ import com.lastwave.app.ui.common.TrackMenuTarget
 import com.lastwave.app.ui.common.adaptiveContentWidth
 import com.lastwave.app.ui.common.groupPositionFor
 import com.lastwave.app.ui.common.groupShape
+import com.lastwave.app.ui.common.rememberAmbientFloat
 import com.lastwave.app.ui.common.safeDrawingBottomPadding
 import com.lastwave.app.ui.common.safeHorizontalContentPadding
 import com.lastwave.app.ui.player.LocalMiniPlayerScrollClearance
@@ -89,7 +90,7 @@ fun NewReleasesScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val musicPlayer = LocalMusicPlayer.current
-    val playbackState by musicPlayer.chromeState.collectAsStateWithLifecycle()
+    val playbackState by musicPlayer.listPlaybackState.collectAsStateWithLifecycle()
     val listState = rememberLazyListState()
     var menuTrack by remember { mutableStateOf<YouTubeMusicTrack?>(null) }
 
@@ -115,12 +116,14 @@ fun NewReleasesScreen(
         modifier = Modifier.fillMaxSize(),
         contentAlignment = Alignment.TopCenter,
     ) {
-        Column(
+        GlassHeaderLayout(
             Modifier
                 .fillMaxSize()
                 .adaptiveContentWidth(maxWidth = 860.dp),
-        ) {
+            header = { headerModifier, headerBackdrop ->
             ExpressiveHeader(
+                modifier = headerModifier,
+                backdrop = headerBackdrop,
                 title = stringResource(R.string.nr_title),
                 subtitle = stringResource(R.string.nr_sub),
                 onBack = onBack,
@@ -129,6 +132,9 @@ fun NewReleasesScreen(
                     HeaderActionIcon(Icons.Filled.Shuffle, "Shuffle all", viewModel::shuffle)
                 },
             )
+            },
+        ) { headerInset ->
+        Column(Modifier.fillMaxSize()) {
 
             Box(Modifier.fillMaxSize().safeHorizontalContentPadding()) {
                 Crossfade(
@@ -142,7 +148,7 @@ fun NewReleasesScreen(
                             contentPadding = PaddingValues(
                                 start = 16.dp,
                                 end = 16.dp,
-                                top = 16.dp,
+                                top = 16.dp + headerInset,
                                 bottom = 24.dp + LocalMiniPlayerScrollClearance.current + safeDrawingBottomPadding(),
                             ),
                             verticalArrangement = Arrangement.spacedBy(GroupGap),
@@ -210,7 +216,7 @@ fun NewReleasesScreen(
                             LazyColumn(
                                 state = listState,
                                 contentPadding = PaddingValues(
-                                    top = 10.dp,
+                                    top = 10.dp + headerInset,
                                     bottom = 24.dp + LocalMiniPlayerScrollClearance.current + safeDrawingBottomPadding(),
                                 ),
                                 verticalArrangement = Arrangement.spacedBy(GroupGap),
@@ -362,13 +368,14 @@ fun NewReleasesScreen(
                 }
             }
         }
+        }
     }
 
     menuTrack?.let { track ->
         val trackIndex = state.tracks.indexOfFirst { it.videoId == track.videoId }
         TrackContextMenuSheet(
             target = TrackMenuTarget.Track(track.title, track.artist, ""),
-            capabilities = TrackMenuCapabilities(showCopyActions = true, showDeleteScrobble = false),
+            capabilities = TrackMenuCapabilities(showDeleteScrobble = false),
             playableTrack = PlayableTrack(
                 title = track.title,
                 artist = track.artist,
@@ -387,7 +394,7 @@ fun NewReleasesScreen(
 
 @Composable
 private fun NewReleasesSkeletonRow(
-    brush: Brush,
+    brush: () -> Brush,
     position: GroupPosition,
     modifier: Modifier = Modifier,
 ) {
@@ -407,7 +414,7 @@ private fun NewReleasesSkeletonRow(
                 modifier = Modifier
                     .size(52.dp)
                     .clip(RoundedCornerShape(12.dp))
-                    .background(brush),
+                    .drawBehind { drawRect(brush()) },
             )
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
@@ -416,7 +423,7 @@ private fun NewReleasesSkeletonRow(
                         .fillMaxWidth(0.65f)
                         .height(14.dp)
                         .clip(RoundedCornerShape(4.dp))
-                        .background(brush),
+                        .drawBehind { drawRect(brush()) },
                 )
                 Spacer(Modifier.height(6.dp))
                 Box(
@@ -424,7 +431,7 @@ private fun NewReleasesSkeletonRow(
                         .fillMaxWidth(0.42f)
                         .height(11.dp)
                         .clip(RoundedCornerShape(4.dp))
-                        .background(brush),
+                        .drawBehind { drawRect(brush()) },
                 )
             }
         }
@@ -432,14 +439,13 @@ private fun NewReleasesSkeletonRow(
 }
 
 @Composable
-private fun shimmerBrush(): Brush {
+private fun shimmerBrush(): () -> Brush {
     val shimmerColors = listOf(
         MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.5f),
         MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.9f),
         MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.5f),
     )
-    val transition = rememberInfiniteTransition(label = "shimmerTransition")
-    val translateAnim by transition.animateFloat(
+    val translateAnim = rememberAmbientFloat(
         initialValue = 0f,
         targetValue = 1200f,
         animationSpec = infiniteRepeatable(
@@ -448,9 +454,13 @@ private fun shimmerBrush(): Brush {
         ),
         label = "shimmerAnim",
     )
-    return Brush.linearGradient(
-        colors = shimmerColors,
-        start = Offset(translateAnim - 300f, translateAnim - 300f),
-        end = Offset(translateAnim, translateAnim),
-    )
+    // Brush is built in the draw phase so the skeleton repaints without recomposing the list each frame.
+    return {
+        val t = translateAnim.value
+        Brush.linearGradient(
+            colors = shimmerColors,
+            start = Offset(t - 300f, t - 300f),
+            end = Offset(t, t),
+        )
+    }
 }

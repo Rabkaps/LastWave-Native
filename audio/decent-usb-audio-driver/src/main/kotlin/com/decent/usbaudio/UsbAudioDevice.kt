@@ -34,6 +34,7 @@ class UsbAudioDevice private constructor(private val context: Context) {
     private var connection: UsbDeviceConnection? = null
     private var currentDevice: UsbDevice? = null
     private var claimedInterface: UsbInterface? = null
+    private var claimedControlInterface: UsbInterface? = null
     /**
      * bInterfaceNumber of the PLAYBACK AudioStreaming interface (-1 = unknown).
      * USB headset-style dongles also expose a CAPTURE (microphone) AS
@@ -41,6 +42,7 @@ class UsbAudioDevice private constructor(private val context: Context) {
      * playback one or the driver ends up driving the microphone.
      */
     @Volatile private var playbackInterfaceId: Int = -1
+    @Volatile private var audioControlInterfaceId: Int = 0
 
     /** UAC version of the open device (100 / 200 / 300, 0 = unknown). */
     @Volatile var currentUacVersion: Int = 0
@@ -48,6 +50,9 @@ class UsbAudioDevice private constructor(private val context: Context) {
 
     /** Per playback alt: sample rates from the UAC1 Format Type I descriptor (empty = not stated). */
     private var parsedAltRates: Map<Int, AltRates> = emptyMap()
+    private var parsedAltChannels: Map<Int, Int> = emptyMap()
+    @Volatile var lastRateWriteTrusted: Boolean = false
+        private set
 
     private class AltRates(val discrete: List<Int>, val min: Int, val max: Int) {
         fun accepts(rate: Int): Boolean =
@@ -85,6 +90,7 @@ class UsbAudioDevice private constructor(private val context: Context) {
          */
         private val CONTINUOUS_FEEDBACK_DEVICES = setOf(
             0x2fc6 to 0xf82d, // Luxury & Precision UAC Device (#474)
+            0x2d87 to 0x003b, // Cayin RU3 UAC 2.0
         )
 
         fun needsContinuousFeedback(vendorId: Int, productId: Int): Boolean =
@@ -222,6 +228,7 @@ class UsbAudioDevice private constructor(private val context: Context) {
 
         if (currentDevice?.vendorId != device.vendorId || currentDevice?.productId != device.productId) {
             cachedSupportedRates = emptyList()
+            cachedRawSupportedRates = emptyList()
         }
 
         // Find the AudioStreaming interface and its endpoints
@@ -279,8 +286,13 @@ class UsbAudioDevice private constructor(private val context: Context) {
                 .firstOrNull { it.interfaceClass == UsbConstants.USB_CLASS_AUDIO && it.interfaceSubclass == 1 }
 
         if (controlInterface != null) {
+            audioControlInterfaceId = controlInterface.id
             val claimed = conn.claimInterface(controlInterface, true)
             Log.i(TAG, "Claimed AudioControl interface ${controlInterface.id} force=true: $claimed")
+            claimedControlInterface = if (claimed) controlInterface else null
+        } else {
+            audioControlInterfaceId = 0
+            claimedControlInterface = null
         }
 
         // Claim the AudioStreaming interface with force=true to disconnect kernel driver (snd-usb-audio)
@@ -412,6 +424,7 @@ class UsbAudioDevice private constructor(private val context: Context) {
         // so the same fd is reused (native claims are on this fd).
         cachedDeviceInfo = null
         claimedInterface = null
+        claimedControlInterface = null
         // DO NOT close connection — the fd from reset+native claim must be reused
         // The next openDevice() will see connection != null and skip re-opening
     }
@@ -421,6 +434,20 @@ class UsbAudioDevice private constructor(private val context: Context) {
     /** Optional CLOCK_SELECTOR (0x0B) entity ID and its 1-indexed input pin -> clockSourceId list. */
     private var parsedClockSelectorId: Int = -1
     private var parsedClockSelectorPins: List<Int> = emptyList()
+    /**
+     * Clock Source IDs that actually drive the PLAYBACK path: the playback
+     * AS interface's bTerminalLink -> USB-streaming Input Terminal ->
+     * bCSourceID, followed through Clock Multipliers / Selectors. Empty when
+     * the topology can't be resolved (then every parsed source is tried).
+     *
+     * DACs with a microphone/capture path expose more than one Clock Source
+     * (e.g. CrinEar Protocol Micro: 0x1B for the mic, 0x1E for playback).
+     * Setting/reading the first one in descriptor order programmed the mic
+     * clock and then "verified" it, leaving the real playback clock at its
+     * old rate; on an adaptive endpoint that underruns continuously and
+     * sounds distorted/hissy.
+     */
+    private var playbackClockSourceIds: List<Int> = emptyList()
     /** Active clock source ID last selected via setSampleRate(). */
     @Volatile private var activeClockSourceId: Int = -1
     /** Per-Clock-Source supported sample rates discovered via GET_RANGE. */
@@ -483,16 +510,88 @@ class UsbAudioDevice private constructor(private val context: Context) {
             i += bLength
         }
 
-        parsedClockSourceIds = sources
+        val playbackClocks = resolvePlaybackClockSources(raw, sources)
+        // Playback-path clocks first, so every "try in order" loop below
+        // (set / read / range / valid) hits the right entity first.
+        parsedClockSourceIds = (playbackClocks + sources).distinct()
+        playbackClockSourceIds = playbackClocks
         parsedClockSelectorId = selectorId
         parsedClockSelectorPins = selectorPins
-        val primary = sources.firstOrNull() ?: -1
+        if (playbackClocks.isNotEmpty()) {
+            Log.i(TAG, "parseClockSourceId: playback clock(s)=${playbackClocks.map { "0x" + it.toString(16) }} of ${sources.map { "0x" + it.toString(16) }}")
+            trace("playbackClock=${playbackClocks.joinToString(",") { "0x" + it.toString(16) }} allClocks=${sources.joinToString(",") { "0x" + it.toString(16) }}")
+        }
+        val primary = parsedClockSourceIds.firstOrNull() ?: -1
         activeClockSourceId = primary
         if (primary < 0) {
             Log.w(TAG, "parseClockSourceId: no CLOCK_SOURCE descriptor found")
         }
         return primary
     }
+
+    /**
+     * Walks the UAC2 topology from the playback streaming interface to the
+     * Clock Source(s) feeding it. Returns an empty list when anything is
+     * missing or ambiguous; callers then fall back to descriptor order.
+     */
+    private fun resolvePlaybackClockSources(raw: ByteArray, allSources: List<Int>): List<Int> = runCatching {
+        if (allSources.size <= 1) return@runCatching allSources
+        val inputTerminalClock = mutableMapOf<Int, Int>()   // terminal ID -> bCSourceID
+        val multiplierSource = mutableMapOf<Int, Int>()     // multiplier ID -> bCSourceID
+        val selectorInputs = mutableMapOf<Int, List<Int>>() // selector ID -> pins
+        var terminalLink = -1
+        var inAudioControl = false
+        var currentIface = -1
+        var i = 0
+        while (i + 1 < raw.size) {
+            val bLength = raw[i].toInt() and 0xFF
+            if (bLength < 2 || i + bLength > raw.size) break
+            val type = raw[i + 1].toInt() and 0xFF
+            if (type == 0x04 && bLength >= 9) {
+                currentIface = raw[i + 2].toInt() and 0xFF
+                val cls = raw[i + 5].toInt() and 0xFF
+                val sub = raw[i + 6].toInt() and 0xFF
+                inAudioControl = cls == 1 && sub == 1
+            } else if (type == 0x24 && bLength >= 4) {
+                val subtype = raw[i + 2].toInt() and 0xFF
+                if (inAudioControl) {
+                    val id = raw[i + 3].toInt() and 0xFF
+                    when (subtype) {
+                        // INPUT_TERMINAL: [.., bTerminalID, wTerminalType(2), bAssocTerminal, bCSourceID, ..]
+                        0x02 -> if (bLength >= 8) inputTerminalClock[id] = raw[i + 7].toInt() and 0xFF
+                        // CLOCK_SELECTOR: [.., bClockID, bNrInPins, baCSourceID...]
+                        0x0B -> if (bLength >= 5) {
+                            val n = raw[i + 4].toInt() and 0xFF
+                            selectorInputs[id] = (0 until n).mapNotNull { p ->
+                                (i + 5 + p).takeIf { it < i + bLength }?.let { raw[it].toInt() and 0xFF }
+                            }
+                        }
+                        // CLOCK_MULTIPLIER: [.., bClockID, bCSourceID, ..]
+                        0x0C -> if (bLength >= 5) multiplierSource[id] = raw[i + 4].toInt() and 0xFF
+                    }
+                } else if (subtype == 0x01 && bLength >= 4 && terminalLink < 0 &&
+                    playbackInterfaceId >= 0 && currentIface == playbackInterfaceId
+                ) {
+                    // AS_GENERAL of the playback interface: [.., bTerminalLink, ..]
+                    terminalLink = raw[i + 3].toInt() and 0xFF
+                }
+            }
+            i += bLength
+        }
+        val start = inputTerminalClock[terminalLink] ?: return@runCatching emptyList()
+        val result = linkedSetOf<Int>()
+        val seen = mutableSetOf<Int>()
+        fun walk(id: Int) {
+            if (!seen.add(id)) return
+            when {
+                id in allSources -> result += id
+                id in multiplierSource -> walk(multiplierSource.getValue(id))
+                id in selectorInputs -> selectorInputs.getValue(id).forEach { walk(it) }
+            }
+        }
+        walk(start)
+        result.toList()
+    }.getOrDefault(emptyList())
 
     /**
      * Parse raw USB descriptors to find the best (highest bit depth) alt setting
@@ -510,6 +609,7 @@ class UsbAudioDevice private constructor(private val context: Context) {
         val raw = conn.rawDescriptors ?: return Pair(1, 16)
         val altSettings = mutableListOf<Pair<Int, Int>>()
         val altRates = HashMap<Int, AltRates>()
+        val altChannels = HashMap<Int, Int>()
 
         var i = 0
         var currentAlt = 0
@@ -535,18 +635,22 @@ class UsbAudioDevice private constructor(private val context: Context) {
                 if (inAudioStreaming) currentAlt = bAlternateSetting
             }
 
-            // CS_INTERFACE (0x24) in AudioStreaming — Format Type I (subtype 0x02)
             if (inAudioStreaming && bDescriptorType == 0x24 && bLength >= 6) {
                 val bDescriptorSubtype = raw[i + 2].toInt() and 0xFF
-                if (bDescriptorSubtype == 0x02) {
+                if (bDescriptorSubtype == 0x01 && uacVersion != 100 && currentAlt > 0 && bLength >= 11) {
+                    val nrCh = raw[i + 10].toInt() and 0xFF
+                    if (nrCh in 1..16) altChannels[currentAlt] = nrCh
+                } else if (bDescriptorSubtype == 0x02) {
+                    if (uacVersion == 100 && currentAlt > 0) {
+                        val nrCh = raw[i + 4].toInt() and 0xFF
+                        if (nrCh in 1..16) altChannels[currentAlt] = nrCh
+                    }
                     val bSubslotSize: Int
                     val bBitResolution: Int
                     if (uacVersion == 100) {
-                        // UAC 1.0: bSubframeSize is at offset 5, bBitResolution at offset 6
                         bSubslotSize = if (bLength >= 7) raw[i + 5].toInt() and 0xFF else 2
                         bBitResolution = if (bLength >= 7) raw[i + 6].toInt() and 0xFF else 16
                     } else {
-                        // UAC 2.0/3.0: bSubslotSize is at offset 4, bBitResolution at offset 5
                         bSubslotSize = raw[i + 4].toInt() and 0xFF
                         bBitResolution = raw[i + 5].toInt() and 0xFF
                     }
@@ -568,7 +672,7 @@ class UsbAudioDevice private constructor(private val context: Context) {
                         }
                         altRates[currentAlt] = AltRates(discrete, lo, hi)
                     }
-                    trace("alt=$currentAlt bits=$bBitResolution container=$containerBits rates=${altRates[currentAlt] ?: "-"}")
+                    trace("alt=$currentAlt bits=$bBitResolution container=$containerBits ch=${altChannels[currentAlt] ?: "-"} rates=${altRates[currentAlt] ?: "-"}")
 
                     if (currentAlt > 0) {
                         altSettings.add(Pair(currentAlt, containerBits))
@@ -585,6 +689,7 @@ class UsbAudioDevice private constructor(private val context: Context) {
 
         parsedAltSettings = altSettings
         parsedAltRates = altRates
+        parsedAltChannels = altChannels
         Log.i(TAG, "parseBestAltSetting: best alt=$bestAlt bits=$bestBits, all=$altSettings")
         return Pair(bestAlt, bestBits)
     }
@@ -664,21 +769,31 @@ class UsbAudioDevice private constructor(private val context: Context) {
      * expose different alts for different rate ranges; streaming a rate the
      * selected alt does not support plays garbage.
      */
-    fun findAltSetting(targetBitDepth: Int, rateHz: Int): Pair<Int, Int> {
-        val rated = parsedAltRates
-        if (rated.isNotEmpty() && rateHz > 0) {
-            val usable = parsedAltSettings.filter { (alt, _) -> rated[alt]?.accepts(rateHz) ?: true }
-            if (usable.isNotEmpty()) {
-                val pick = usable.firstOrNull { it.second == targetBitDepth }
-                    ?: usable.filter { it.second > targetBitDepth }.minByOrNull { it.second }
-                    ?: usable.maxByOrNull { it.second }!!
-                trace("findAltSetting(bits=$targetBitDepth, rate=$rateHz) -> alt=${pick.first} wireBits=${pick.second}")
-                return pick
-            }
-            trace("findAltSetting: no alt states $rateHz Hz; falling back to bit depth only")
+    fun findAltSetting(targetBitDepth: Int, rateHz: Int, channelCount: Int = 2): Pair<Int, Int> {
+        val channelFiltered = if (parsedAltChannels.isNotEmpty() && channelCount > 0) {
+            parsedAltSettings.filter { (alt, _) -> (parsedAltChannels[alt] ?: channelCount) == channelCount }
+                .ifEmpty { parsedAltSettings }
+        } else {
+            parsedAltSettings
         }
-        val pick = findAltSettingForBitDepth(targetBitDepth)
-        trace("findAltSetting(bits=$targetBitDepth, rate=$rateHz) -> alt=${pick.first} wireBits=${pick.second}")
+        val rated = parsedAltRates
+        val usable = if (rated.isNotEmpty() && rateHz > 0) {
+            channelFiltered.filter { (alt, _) -> rated[alt]?.accepts(rateHz) ?: true }
+                .ifEmpty {
+                    trace("findAltSetting: no alt states $rateHz Hz for ${channelCount}ch; falling back")
+                    channelFiltered
+                }
+        } else {
+            channelFiltered
+        }
+        val pick = if (usable.isNotEmpty()) {
+            usable.firstOrNull { it.second == targetBitDepth }
+                ?: usable.filter { it.second > targetBitDepth }.minByOrNull { it.second }
+                ?: usable.maxByOrNull { it.second }!!
+        } else {
+            findAltSettingForBitDepth(targetBitDepth)
+        }
+        trace("findAltSetting(bits=$targetBitDepth, rate=$rateHz, ch=$channelCount) -> alt=${pick.first} wireBits=${pick.second}")
         return pick
     }
 
@@ -714,6 +829,7 @@ class UsbAudioDevice private constructor(private val context: Context) {
     }
 
     private var cachedSupportedRates: List<Int> = emptyList()
+    private var cachedRawSupportedRates: List<Int> = emptyList()
 
     /**
      * Close the USB device and release all resources.
@@ -726,17 +842,43 @@ class UsbAudioDevice private constructor(private val context: Context) {
         cachedDeviceInfo = null
         clockSourceRateMap.clear()
         parsedClockSourceIds = emptyList()
+        playbackClockSourceIds = emptyList()
         parsedClockSelectorId = -1
         parsedClockSelectorPins = emptyList()
         activeClockSourceId = -1
-        claimedInterface?.let { iface ->
-            runCatching { connection?.releaseInterface(iface) }
-            claimedInterface = null
+        parsedAltChannels = emptyMap()
+        lastRateWriteTrusted = false
+        val conn = connection
+        val fd = conn?.fileDescriptor ?: -1
+        val controlIface = claimedControlInterface
+        val streamIface = claimedInterface
+        claimedControlInterface = null
+        claimedInterface = null
+        // Release ALL interfaces BEFORE calling USBDEVFS_CONNECT on AudioControl:
+        // snd-usb-audio probes AudioControl and immediately claims all AudioStreaming
+        // interfaces; if AudioStreaming is still claimed by us, probe fails with -EBUSY.
+        streamIface?.let { iface ->
+            runCatching { conn?.releaseInterface(iface) }
         }
-        runCatching { connection?.close() }
+        controlIface?.let { iface ->
+            runCatching { conn?.releaseInterface(iface) }
+        }
+        if (fd >= 0) {
+            val controlAttachRet = controlIface?.let { iface ->
+                runCatching { UsbAudioStream.nativeUsbAttachKernelDriver(fd, iface.id) }.getOrDefault(-1)
+            } ?: 0
+            streamIface?.let { iface ->
+                runCatching { UsbAudioStream.nativeUsbAttachKernelDriver(fd, iface.id) }
+            }
+            if (controlAttachRet < 0) {
+                runCatching { UsbAudioStream.nativeUsbReset(fd) }
+            }
+        }
+        runCatching { conn?.close() }
         connection = null
         currentDevice = null
         playbackInterfaceId = -1
+        audioControlInterfaceId = 0
         Log.i(TAG, "USB device closed")
     }
 
@@ -766,7 +908,7 @@ class UsbAudioDevice private constructor(private val context: Context) {
         val rangeBuf = ByteArray(258)
         val stopOnFirstHit = parsedClockSourceIds.size <= 1
         for (csId in candidateIds) {
-            val wIndex = (csId shl 8) or 0
+            val wIndex = (csId shl 8) or (audioControlInterfaceId and 0xFF)
             val ret = conn.controlTransfer(
                 0xA1,
                 0x02,   // GET_RANGE
@@ -836,6 +978,11 @@ class UsbAudioDevice private constructor(private val context: Context) {
             }
         }
 
+        val rawSorted = rates.sorted()
+        if (rawSorted.isNotEmpty()) {
+            cachedRawSupportedRates = rawSorted
+        }
+
         // Single-crystal DACs (only 1 Clock Source and no Clock Selector) derive high-speed
         // clocks from a 48 kHz-family crystal (12 / 24.576 MHz) where 48/96/192/384 kHz have
         // exact integer frames per 125us USB microframe (6/12/24/48). High-rate 44.1 kHz
@@ -868,6 +1015,18 @@ class UsbAudioDevice private constructor(private val context: Context) {
         return sorted
     }
 
+    /**
+     * Returns all hardware sample rates advertised by the DAC's descriptors without stripping
+     * 44.1 kHz high-rate multiples (88.2 / 176.4 / 352.8 / 705.6 kHz). Required for DoP (DSD over PCM)
+     * streams which cannot be sample-rate converted without destroying the DoP markers.
+     */
+    fun queryRawSupportedSampleRates(): List<Int> {
+        if (cachedRawSupportedRates.isEmpty()) {
+            querySupportedSampleRates()
+        }
+        return cachedRawSupportedRates
+    }
+
     private fun readLeInt24(buf: ByteArray, offset: Int): Int =
         (buf[offset].toInt() and 0xFF) or
             ((buf[offset + 1].toInt() and 0xFF) shl 8) or
@@ -885,7 +1044,7 @@ class UsbAudioDevice private constructor(private val context: Context) {
         if (pinZeroIndex < 0) return
         val pinNumber = (pinZeroIndex + 1).toByte() // UAC2 Clock Selector pins are 1-based
         val pinData = byteArrayOf(pinNumber)
-        val wIndex = (parsedClockSelectorId shl 8) or 0
+        val wIndex = (parsedClockSelectorId shl 8) or (audioControlInterfaceId and 0xFF)
         val ret = conn.controlTransfer(
             0x21,
             0x01,   // SET_CUR
@@ -904,11 +1063,13 @@ class UsbAudioDevice private constructor(private val context: Context) {
      */
     fun setSampleRate(sampleRateHz: Int): Boolean {
         val conn = connection ?: return false
+        lastRateWriteTrusted = false
         if (currentUacVersion == 100) {
             // UAC1 has no Clock Source entities. Blasting UAC2 SET_CUR at
             // guessed entity IDs can hit a Feature/Mixer unit instead and
             // never sets the rate. UAC1 sets it on the streaming endpoint.
             val ok = setUac1EndpointRate(conn, sampleRateHz)
+            lastRateWriteTrusted = ok
             trace("setSampleRate($sampleRateHz) UAC1 endpoint: ${if (ok) "OK" else "FAILED"}")
             return ok
         }
@@ -921,12 +1082,23 @@ class UsbAudioDevice private constructor(private val context: Context) {
 
         // Prioritize the Clock Source entity whose GET_RANGE explicitly includes sampleRateHz
         // (critical for dual-oscillator DACs with separate 44.1kHz and 48kHz crystals).
+        // When several clocks accept the rate, prefer the one with the widest
+        // range: a clock fixed to a single rate (typically 48 kHz) is almost
+        // always the capture/mic path (e.g. KEFINE Loric: 0x3={48k} vs
+        // 0x6={44.1k..384k}). Only matters if the topology walk failed.
         val matchingClockSources = clockSourceRateMap.entries
             .filter { sampleRateHz in it.value }
+            .sortedByDescending { it.value.size }
             .map { it.key }
         val detectedId = cachedDeviceInfo?.clockSourceId ?: -1
+        val playbackClocks = playbackClockSourceIds
         val clockSourceIds = buildList {
-            if (matchingClockSources.isNotEmpty()) {
+            if (playbackClocks.isNotEmpty()) {
+                // Known topology: only ever program the playback path. A
+                // capture-path clock accepting the rate proves nothing.
+                addAll(matchingClockSources.filter { it in playbackClocks })
+                addAll(playbackClocks)
+            } else if (matchingClockSources.isNotEmpty()) {
                 addAll(matchingClockSources)
             } else if (parsedClockSourceIds.isNotEmpty()) {
                 addAll(parsedClockSourceIds)
@@ -945,7 +1117,7 @@ class UsbAudioDevice private constructor(private val context: Context) {
 
         for (csId in clockSourceIds) {
             selectClockSelectorPinIfNeeded(conn, csId)
-            val wIndex = (csId shl 8) or 0  // entityId << 8 | audioControlInterface(0)
+            val wIndex = (csId shl 8) or (audioControlInterfaceId and 0xFF)
             val ret = conn.controlTransfer(
                     0x21,    // bmRequestType: Host-to-Device, Class, Interface
                     0x01,    // bRequest: SET_CUR
@@ -955,9 +1127,12 @@ class UsbAudioDevice private constructor(private val context: Context) {
                     data.size,
                     CONTROL_TIMEOUT_MS     // timeout ms
             )
-            if (ret >= 0) {
+            if (ret == data.size) {
                 activeClockSourceId = csId
-                Log.i(TAG, "setSampleRate($sampleRateHz Hz): SUCCESS with clockSourceId=0x${csId.toString(16)} (wIndex=0x${wIndex.toString(16)}, ret=$ret)")
+                lastRateWriteTrusted = csId in parsedClockSourceIds ||
+                    csId in playbackClockSourceIds ||
+                    clockSourceRateMap[csId]?.contains(sampleRateHz) == true
+                Log.i(TAG, "setSampleRate($sampleRateHz Hz): SUCCESS with clockSourceId=0x${csId.toString(16)} (wIndex=0x${wIndex.toString(16)}, ret=$ret, trusted=$lastRateWriteTrusted)")
                 return true
             }
         }
@@ -979,7 +1154,8 @@ class UsbAudioDevice private constructor(private val context: Context) {
                 uac1Data.size,
                 CONTROL_TIMEOUT_MS,
             )
-            if (ret >= 0) {
+            if (ret == uac1Data.size) {
+                lastRateWriteTrusted = true
                 Log.i(TAG, "setSampleRate($sampleRateHz Hz): SUCCESS via UAC1 endpoint 0x${epOut.toString(16)}")
                 return true
             }
@@ -1014,7 +1190,7 @@ class UsbAudioDevice private constructor(private val context: Context) {
             }
         }.distinct()
         for (csId in clockSourceIds) {
-            val wIndex = (csId shl 8) or 0
+            val wIndex = (csId shl 8) or (audioControlInterfaceId and 0xFF)
             val ret = conn.controlTransfer(
                     0xA1,    // bmRequestType: Device-to-Host, Class, Interface
                     0x01,    // bRequest: GET_CUR (actually CUR is 0x01 for both)
@@ -1078,7 +1254,7 @@ class UsbAudioDevice private constructor(private val context: Context) {
         )
         // bmRequestType 0x22 = Host-to-Device | Class | Endpoint, SET_CUR (0x01),
         // wValue = SAMPLING_FREQ_CONTROL (0x01) << 8, wIndex = endpoint address.
-        return conn.controlTransfer(0x22, 0x01, 0x0100, epOut, data, data.size, CONTROL_TIMEOUT_MS) >= 0
+        return conn.controlTransfer(0x22, 0x01, 0x0100, epOut, data, data.size, CONTROL_TIMEOUT_MS) == data.size
     }
 
     private fun readUac1EndpointRate(conn: UsbDeviceConnection): Int {
@@ -1111,7 +1287,7 @@ class UsbAudioDevice private constructor(private val context: Context) {
         val clockSourceIds = if (detectedId > 0) intArrayOf(detectedId)
                 else intArrayOf(0x05, 0x09, 0x0A, 0x0B, 0x0C, 0x28, 0x29)
         for (csId in clockSourceIds) {
-            val wIndex = (csId shl 8) or 0
+            val wIndex = (csId shl 8) or (audioControlInterfaceId and 0xFF)
             val ret = conn.controlTransfer(
                     0xA1,    // bmRequestType: Device-to-Host, Class, Interface
                     0x01,    // bRequest: GET_CUR

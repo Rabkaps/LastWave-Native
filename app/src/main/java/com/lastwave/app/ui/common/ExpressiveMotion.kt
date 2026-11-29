@@ -6,10 +6,6 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 
@@ -68,24 +64,16 @@ object ExpressiveMotion {
     // Legacy alias
     fun <T> smoothSpring() = effectsDefault<T>()
 
-    fun forwardEnter(): EnterTransition =
-        fadeIn(effectsDefault()) +
-            slideInHorizontally(spatialDefault()) { it / 10 } +
-            scaleIn(spatialFast(), initialScale = 0.96f)
+    // Pages slide over each other, no fade or scale: an animated alpha on a
+    // full-screen page made HWUI copy it offscreen on every frame of the push.
+    // No bounce, or the overshoot uncovers the page underneath at the edge.
+    fun forwardEnter(): EnterTransition = slideInHorizontally(effectsDefault()) { it }
 
-    fun forwardExit(): ExitTransition =
-        fadeOut(effectsFast()) +
-            scaleOut(effectsDefault(), targetScale = 0.985f)
+    fun forwardExit(): ExitTransition = slideOutHorizontally(effectsDefault()) { -it / 4 }
 
-    fun backEnter(): EnterTransition =
-        fadeIn(effectsDefault()) +
-            slideInHorizontally(spatialDefault()) { -it / 12 } +
-            scaleIn(spatialFast(), initialScale = 0.96f)
+    fun backEnter(): EnterTransition = slideInHorizontally(effectsDefault()) { -it / 4 }
 
-    fun backExit(): ExitTransition =
-        fadeOut(effectsFast()) +
-            slideOutHorizontally(spatialDefault()) { it / 12 } +
-            scaleOut(effectsDefault(), targetScale = 0.985f)
+    fun backExit(): ExitTransition = slideOutHorizontally(effectsDefault()) { it }
 }
 
 /**

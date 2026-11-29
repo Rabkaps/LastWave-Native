@@ -4,10 +4,8 @@ import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.keyframes
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -43,6 +41,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import com.lastwave.app.data.generate.youtubeVideoIdOrNull
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -53,10 +52,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
+import com.lastwave.app.ui.common.TrackMiniTrayData
+import com.lastwave.app.ui.common.TrackMiniTraySheet
 import androidx.compose.ui.unit.dp
 import com.lastwave.app.R
 import androidx.hilt.navigation.compose.hiltViewModel
@@ -65,6 +67,7 @@ import com.lastwave.app.data.generate.GeneratedTrack
 import com.lastwave.app.playback.toPlayableTrack
 import com.lastwave.app.ui.common.ArtworkImage
 import com.lastwave.app.ui.common.ExpressiveHeader
+import com.lastwave.app.ui.common.GlassHeaderLayout
 import com.lastwave.app.ui.common.ExpressiveMotion
 import com.lastwave.app.ui.common.GroupGap
 import com.lastwave.app.ui.common.GroupPosition
@@ -76,12 +79,13 @@ import com.lastwave.app.ui.common.TrackContextMenuSheet
 import com.lastwave.app.ui.common.TrackMenuCapabilities
 import com.lastwave.app.ui.common.TrackMenuTarget
 import com.lastwave.app.ui.common.groupShape
+import com.lastwave.app.ui.common.rememberAmbientFloat
 import com.lastwave.app.ui.player.LocalMiniPlayerScrollClearance
 import com.lastwave.app.ui.player.LocalMusicPlayer
 import com.lastwave.app.ui.theme.ExpressivePillShape
 
 @Composable
-private fun shimmerBrush(): Brush {
+private fun shimmerBrush(): () -> Brush {
     val base = MaterialTheme.colorScheme.surfaceContainerHighest
     val highlight = androidx.compose.ui.graphics.lerp(base, MaterialTheme.colorScheme.primary, 0.22f)
     val shimmerColors = listOf(
@@ -89,8 +93,7 @@ private fun shimmerBrush(): Brush {
         highlight.copy(alpha = 0.85f),
         base.copy(alpha = 0.35f),
     )
-    val transition = rememberInfiniteTransition(label = "shimmer")
-    val translateAnim by transition.animateFloat(
+    val translateAnim = rememberAmbientFloat(
         initialValue = -400f,
         targetValue = 1200f,
         animationSpec = infiniteRepeatable(
@@ -105,20 +108,25 @@ private fun shimmerBrush(): Brush {
         ),
         label = "shimmerAnim",
     )
-    return Brush.linearGradient(
-        colors = shimmerColors,
-        start = Offset(translateAnim - 300f, translateAnim - 300f),
-        end = Offset(translateAnim, translateAnim),
-    )
+    // Brush is built in the draw phase so the skeleton repaints without recomposing the list each frame.
+    return {
+        val t = translateAnim.value
+        Brush.linearGradient(
+            colors = shimmerColors,
+            start = Offset(t - 300f, t - 300f),
+            end = Offset(t, t),
+        )
+    }
 }
 
 @Composable
 fun DiscoverScreen(onBack: () -> Unit = {}, viewModel: DiscoverViewModel = hiltViewModel()) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val musicPlayer = LocalMusicPlayer.current
-    val playbackState by musicPlayer.chromeState.collectAsStateWithLifecycle()
+    val playbackState by musicPlayer.listPlaybackState.collectAsStateWithLifecycle()
     val listState = rememberLazyListState()
     var menuTrack by remember { mutableStateOf<GeneratedTrack?>(null) }
+    var miniTrayTrack by remember { mutableStateOf<TrackMiniTrayData?>(null) }
     val playbackQueue = remember(state.tracks) { state.tracks.map(GeneratedTrack::toPlayableTrack) }
     val playFromDiscover: (GeneratedTrack) -> Unit = { track ->
         val index = state.tracks.indexOfFirst { it.key == track.key }.coerceAtLeast(0)
@@ -139,12 +147,14 @@ fun DiscoverScreen(onBack: () -> Unit = {}, viewModel: DiscoverViewModel = hiltV
         modifier = Modifier.fillMaxSize(),
         contentAlignment = Alignment.TopCenter,
     ) {
-        Column(
+        GlassHeaderLayout(
             Modifier
                 .fillMaxSize()
                 .adaptiveContentWidth(maxWidth = 860.dp),
-        ) {
+            header = { headerModifier, headerBackdrop ->
             ExpressiveHeader(
+                modifier = headerModifier,
+                backdrop = headerBackdrop,
             title = "Discover",
             subtitle = "Discover fresh tracks",
             onBack = onBack,
@@ -153,6 +163,9 @@ fun DiscoverScreen(onBack: () -> Unit = {}, viewModel: DiscoverViewModel = hiltV
                 HeaderActionIcon(Icons.Filled.Shuffle, "Shuffle Recommendations", viewModel::surpriseMe)
             },
         )
+            },
+        ) { headerInset ->
+        Column(Modifier.fillMaxSize()) {
 
         Box(Modifier.fillMaxSize().safeHorizontalContentPadding()) {
             Crossfade(
@@ -166,7 +179,7 @@ fun DiscoverScreen(onBack: () -> Unit = {}, viewModel: DiscoverViewModel = hiltV
                         contentPadding = PaddingValues(
                             start = 16.dp,
                             end = 16.dp,
-                            top = 16.dp,
+                            top = 16.dp + headerInset,
                             bottom = 24.dp + LocalMiniPlayerScrollClearance.current + safeDrawingBottomPadding(),
                         ),
                         verticalArrangement = Arrangement.spacedBy(GroupGap),
@@ -203,7 +216,7 @@ fun DiscoverScreen(onBack: () -> Unit = {}, viewModel: DiscoverViewModel = hiltV
                         contentPadding = PaddingValues(
                             start = 16.dp,
                             end = 16.dp,
-                            top = 12.dp,
+                            top = 12.dp + headerInset,
                             bottom = 24.dp + LocalMiniPlayerScrollClearance.current + safeDrawingBottomPadding()
                         ),
                         verticalArrangement = Arrangement.spacedBy(GroupGap),
@@ -225,6 +238,17 @@ fun DiscoverScreen(onBack: () -> Unit = {}, viewModel: DiscoverViewModel = hiltV
                                 isPlaying = isPlayingThisSong,
                                 onPlay = { playFromDiscover(track) },
                                 onMenu = { menuTrack = track },
+                                onLongClick = {
+                                    miniTrayTrack = TrackMiniTrayData(
+                                        title = track.name,
+                                        artist = track.artist,
+                                        artworkUrl = track.artworkUrl,
+                                        sourceLabel = "Discover",
+                                        videoId = track.youtubeVideoIdOrNull(),
+                                        durationMs = track.durationMs,
+                                        onPlay = { playFromDiscover(track) },
+                                    )
+                                },
                                 modifier = Modifier,
                             )
                         }
@@ -250,14 +274,22 @@ fun DiscoverScreen(onBack: () -> Unit = {}, viewModel: DiscoverViewModel = hiltV
             }
         }
     }
+        }
     }
 
     menuTrack?.let { track ->
         TrackContextMenuSheet(
             target = TrackMenuTarget.Track(track.name, track.artist, track.url),
-            capabilities = TrackMenuCapabilities(showCopyActions = true, showDeleteScrobble = true),
+            capabilities = TrackMenuCapabilities(showDeleteScrobble = true),
             onPlayInLastWave = { playFromDiscover(track) },
             onDismiss = { menuTrack = null },
+        )
+    }
+
+    miniTrayTrack?.let { tray ->
+        TrackMiniTraySheet(
+            data = tray,
+            onDismiss = { miniTrayTrack = null },
         )
     }
 }
@@ -269,6 +301,7 @@ private fun DiscoverCard(
     isPlaying: Boolean,
     onPlay: () -> Unit,
     onMenu: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     com.lastwave.app.ui.common.ExpressiveGroupTrackRow(
@@ -277,6 +310,7 @@ private fun DiscoverCard(
         position = position,
         isPlaying = isPlaying,
         onClick = onPlay,
+        onLongClick = onLongClick,
         modifier = modifier,
         leading = {
             Box(modifier = Modifier.size(52.dp)) {
@@ -300,7 +334,7 @@ private fun DiscoverCard(
 
 @Composable
 private fun SkeletonCard(
-    brush: Brush,
+    brush: () -> Brush,
     position: GroupPosition = GroupPosition.SINGLE,
     titleWidthFraction: Float = 0.6f,
     subtitleWidthFraction: Float = 0.4f,
@@ -312,12 +346,12 @@ private fun SkeletonCard(
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(52.dp).clip(RoundedCornerShape(12.dp)).background(brush))
+            Box(Modifier.size(52.dp).clip(RoundedCornerShape(12.dp)).drawBehind { drawRect(brush()) })
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
-                Box(Modifier.fillMaxWidth(titleWidthFraction).height(16.dp).clip(RoundedCornerShape(8.dp)).background(brush))
+                Box(Modifier.fillMaxWidth(titleWidthFraction).height(16.dp).clip(RoundedCornerShape(8.dp)).drawBehind { drawRect(brush()) })
                 Spacer(Modifier.height(8.dp))
-                Box(Modifier.fillMaxWidth(subtitleWidthFraction).height(12.dp).clip(RoundedCornerShape(6.dp)).background(brush))
+                Box(Modifier.fillMaxWidth(subtitleWidthFraction).height(12.dp).clip(RoundedCornerShape(6.dp)).drawBehind { drawRect(brush()) })
             }
         }
     }

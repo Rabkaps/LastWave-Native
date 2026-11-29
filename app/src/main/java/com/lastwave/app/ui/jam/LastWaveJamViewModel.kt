@@ -13,7 +13,7 @@ import com.lastwave.app.data.jam.RemotePlaybackEvent
 import com.lastwave.app.data.jam.TrackInfoPayload
 import com.lastwave.app.data.local.SettingsPreferences
 import com.lastwave.app.playback.MusicPlayer
-import com.lastwave.app.playback.MusicPlayerState
+import com.lastwave.app.playback.ListPlaybackState
 import com.lastwave.app.playback.PlaybackProgressState
 import com.lastwave.app.playback.PlayableTrack
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -33,6 +33,14 @@ data class JamUiState(
     val sessionState: JamSessionState = JamSessionState.Disconnected,
     val roomCode: String = "",
     val isHost: Boolean = false,
+    val isMainHost: Boolean = false,
+    val coHostId: String = "",
+    val isPermanentRoom: Boolean = false,
+    val roomName: String = "",
+    val isRadio: Boolean = false,
+    val stationAuto: Boolean = true,
+    val queue: List<TrackInfoPayload> = emptyList(),
+    val myUserId: String = "",
     val isConnected: Boolean = false,
     val isConnecting: Boolean = false,
     val roomMode: String = JamProtocolConstants.MODE_COLLABORATIVE,
@@ -44,8 +52,6 @@ data class JamUiState(
     val currentTrackArtist: String = "",
     val currentArtworkUrl: String? = null,
     val isPlaying: Boolean = false,
-    val currentPositionMs: Long = 0L,
-    val durationMs: Long = 0L,
     val serverUrl: String = JamRepository.DEFAULT_JAM_SERVER_WS,
 )
 
@@ -69,12 +75,41 @@ class LastWaveJamViewModel @Inject constructor(
 
     val chatMessages: StateFlow<List<ChatMessagePayload>> = jamRepository.chatMessages
 
+    /** Server rejections shown inside a room (cooldown, host rules). */
+    val notice: StateFlow<com.lastwave.app.data.jam.JamNotice?> = jamRepository.notice
+
+    fun clearNotice() = jamRepository.clearNotice()
+
+    /** Wall-clock ms until which pause/skip are locked in a public room; 0 = free. */
+    val cooldownUntilMs: StateFlow<Long> = jamRepository.cooldownUntilMs
+
+    private val _roomCounts = MutableStateFlow<Map<String, Int>>(emptyMap())
+    /** Live listener counts for the always-on rooms, keyed by room code. */
+    val roomCounts: StateFlow<Map<String, Int>> = _roomCounts.asStateFlow()
+
+    fun refreshRoomCounts() {
+        viewModelScope.launch {
+            val counts = jamRepository.fetchRoomCounts()
+            if (counts.isNotEmpty()) _roomCounts.value = counts
+        }
+    }
+
+    fun grantHost(userId: String) = jamRepository.grantHost(userId)
+
+    fun revokeHost(userId: String) = jamRepository.revokeHost(userId)
+
+    /** Live stations: the admin hands the station to someone else. */
+    fun makeAdmin(userId: String) = jamRepository.transferAdmin(userId)
+
+    /** Playhead ticks every 60 ms; kept out of [uiState] so only the screens that draw it recompose. */
+    val progress: StateFlow<PlaybackProgressState> = musicPlayer.progressState
+
     val uiState: StateFlow<JamUiState> = combine(
         combine(jamRepository.sessionState, _pendingRoomCode, _pendingDisplayName, _pendingRoomMode) { session, code, name, mode ->
             SessionInput(session, code, name, mode)
         },
-        combine(musicPlayer.state, musicPlayer.progressState, settingsPreferences.settings) { playerState, progress, settings ->
-            PlayerAndSettings(playerState, progress, settings.jamServerUrl.ifBlank { JamRepository.DEFAULT_JAM_SERVER_WS })
+        combine(musicPlayer.listPlaybackState, settingsPreferences.settings) { playerState, settings ->
+            PlayerAndSettings(playerState, settings.jamServerUrl.ifBlank { JamRepository.DEFAULT_JAM_SERVER_WS })
         }
     ) { input, extra ->
         val session = input.session
@@ -82,21 +117,26 @@ class LastWaveJamViewModel @Inject constructor(
         val name = input.name
         val mode = input.mode
         val playerState = extra.playerState
-        val progress = extra.progress
         val currentTrack = playerState.current
         val activeSession = session as? JamSessionState.Active
         val title = currentTrack?.title ?: activeSession?.currentTrack?.title.orEmpty()
         val artist = currentTrack?.artist ?: activeSession?.currentTrack?.artist.orEmpty()
         val artworkUrl = currentTrack?.artworkUrl ?: activeSession?.currentTrack?.artworkUrl
         val isPlaying = playerState.isPlaying
-        val pos = progress.positionMs
-        val dur = progress.durationMs
 
         when (session) {
             is JamSessionState.Active -> JamUiState(
                 sessionState = session,
                 roomCode = session.roomCode,
                 isHost = session.isHost,
+                isMainHost = session.isMainHost,
+                coHostId = session.coHostId,
+                isPermanentRoom = session.permanent,
+                roomName = session.roomName,
+                isRadio = session.radio,
+                stationAuto = session.stationAuto,
+                queue = session.queue,
+                myUserId = session.userId,
                 isConnected = true,
                 isConnecting = false,
                 roomMode = session.roomMode,
@@ -107,8 +147,6 @@ class LastWaveJamViewModel @Inject constructor(
                 currentTrackArtist = artist,
                 currentArtworkUrl = artworkUrl,
                 isPlaying = isPlaying,
-                currentPositionMs = pos,
-                durationMs = dur,
                 serverUrl = extra.serverUrl,
             )
             is JamSessionState.Connecting -> JamUiState(
@@ -122,8 +160,6 @@ class LastWaveJamViewModel @Inject constructor(
                 currentTrackArtist = artist,
                 currentArtworkUrl = artworkUrl,
                 isPlaying = isPlaying,
-                currentPositionMs = pos,
-                durationMs = dur,
                 serverUrl = extra.serverUrl,
             )
             is JamSessionState.Error -> JamUiState(
@@ -136,8 +172,6 @@ class LastWaveJamViewModel @Inject constructor(
                 currentTrackArtist = artist,
                 currentArtworkUrl = artworkUrl,
                 isPlaying = isPlaying,
-                currentPositionMs = pos,
-                durationMs = dur,
                 serverUrl = extra.serverUrl,
             )
             JamSessionState.Disconnected -> JamUiState(
@@ -149,8 +183,6 @@ class LastWaveJamViewModel @Inject constructor(
                 currentTrackArtist = artist,
                 currentArtworkUrl = artworkUrl,
                 isPlaying = isPlaying,
-                currentPositionMs = pos,
-                durationMs = dur,
                 serverUrl = extra.serverUrl,
             )
         }
@@ -164,8 +196,7 @@ class LastWaveJamViewModel @Inject constructor(
     )
 
     private data class PlayerAndSettings(
-        val playerState: MusicPlayerState,
-        val progress: PlaybackProgressState,
+        val playerState: ListPlaybackState,
         val serverUrl: String,
     )
 
@@ -221,28 +252,30 @@ class LastWaveJamViewModel @Inject constructor(
 
     fun togglePlayback() {
         val isAllowed = !uiState.value.isConnected || uiState.value.isHost || uiState.value.roomMode == JamProtocolConstants.MODE_COLLABORATIVE
-        if (isAllowed) {
+        // Resuming is always allowed; only pausing is locked during the cooldown.
+        val pauseLocked = uiState.value.isPlaying && cooldownUntilMs.value > 0L
+        if (isAllowed && !pauseLocked) {
             musicPlayer.togglePlayPause()
         }
     }
 
     fun skipNext() {
         val isAllowed = !uiState.value.isConnected || uiState.value.isHost || uiState.value.roomMode == JamProtocolConstants.MODE_COLLABORATIVE
-        if (isAllowed) {
+        if (isAllowed && cooldownUntilMs.value == 0L) {
             musicPlayer.next()
         }
     }
 
     fun skipPrevious() {
         val isAllowed = !uiState.value.isConnected || uiState.value.isHost || uiState.value.roomMode == JamProtocolConstants.MODE_COLLABORATIVE
-        if (isAllowed) {
+        if (isAllowed && cooldownUntilMs.value == 0L) {
             musicPlayer.previous()
         }
     }
 
     fun seekTo(positionMs: Long) {
         val isAllowed = !uiState.value.isConnected || uiState.value.isHost || uiState.value.roomMode == JamProtocolConstants.MODE_COLLABORATIVE
-        if (isAllowed) {
+        if (isAllowed && cooldownUntilMs.value == 0L) {
             musicPlayer.seekTo(positionMs)
         }
     }
@@ -263,12 +296,12 @@ class LastWaveJamViewModel @Inject constructor(
         jamRepository.leaveRoom()
     }
 
-    fun sendChat(text: String) {
-        jamRepository.sendChat(text)
+    fun sendChat(text: String, replyToId: String? = null) {
+        jamRepository.sendChat(text, replyToId)
     }
 
     fun shareInvite(roomCode: String) {
-        val inviteLink = "lastwave://jam?code=$roomCode"
+        val inviteLink = jamRepository.inviteLink(roomCode)
         val shareIntent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_SUBJECT, "Join my LastWave Jam session")

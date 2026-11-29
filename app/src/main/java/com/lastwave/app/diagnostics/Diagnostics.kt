@@ -36,6 +36,21 @@ object Diagnostics {
 
             AppLog.i(TAG, "Diagnostics starting (pid=${android.os.Process.myPid()})")
 
+            // Off the startup path: the exit-history binder query, and after a crash
+            // decoding its tombstone or ANR trace, ran here before the first frame.
+            Thread({ recordPreviousSessionEnd(context, uncleanSession) }, "lastwave-exit-reasons").apply {
+                isDaemon = true
+                start()
+            }
+
+            startAnrWatchdog()
+        }.onFailure {
+            android.util.Log.e(TAG, "Diagnostics unavailable; continuing without it", it)
+        }
+    }
+
+    private fun recordPreviousSessionEnd(context: Context, uncleanSession: String?) {
+        runCatching {
             // A native crash, a low-memory kill, or a system-recorded ANR leave
             // no Java stack trace for the crash handler to see. Android 11+
             // records them itself and this surfaces them as crash files.
@@ -50,13 +65,17 @@ object Diagnostics {
                         appendLine("The previous session ended without a clean-shutdown marker.")
                         appendLine("The system may have killed the process, or the app may have been")
                         appendLine("swiped from recents. Recorded marker: $uncleanSession")
+                        when {
+                            uncleanSession.contains("playing=true") ->
+                                appendLine("Music WAS playing: the system stopped an active playback session.")
+                            uncleanSession.contains("uiVisible=false") ->
+                                appendLine("Idle in the background (no playback): a routine low-memory reclaim or swipe.")
+                        }
                     },
                 )
             }
-
-            startAnrWatchdog()
         }.onFailure {
-            android.util.Log.e(TAG, "Diagnostics unavailable; continuing without it", it)
+            android.util.Log.e(TAG, "Previous session exit records unavailable", it)
         }
     }
 

@@ -1,3 +1,23 @@
+/*
+ * Copyright (C) 2026 LastWave Authors (https://github.com/Clash-Projects/LastWave-Native)
+ *
+ * SPDX-License-Identifier: GPL-3.0-only
+ *
+ * This file is part of LastWave.
+ *
+ * LastWave is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, version 3 of the License.
+ *
+ * LastWave is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with LastWave. If not, see <https://www.gnu.org/licenses/>.
+ */
+
 package com.lastwave.app.playback
 
 import androidx.media3.common.C
@@ -50,6 +70,23 @@ class NativePcmAudioProcessor(
         setTrimFrameCount(startFrames, endFrames)
         startTrimFramesRemaining = configuredStartTrimFrames
         retainedEndBytes = 0
+        val bytesPerFrame = inputAudioFormat.bytesPerFrame
+        val endTrimBytes = if (bytesPerFrame > 0) {
+            runCatching {
+                Math.multiplyExact(configuredEndTrimFrames, bytesPerFrame)
+            }.getOrDefault(0)
+        } else {
+            0
+        }
+        if (endTrimBytes > retainedEndBuffer.capacity()) {
+            retainedEndBuffer = if (endTrimBytes > 0) {
+                runCatching {
+                    ByteBuffer.allocateDirect(endTrimBytes).order(ByteOrder.LITTLE_ENDIAN)
+                }.getOrDefault(AudioProcessor.EMPTY_BUFFER)
+            } else {
+                AudioProcessor.EMPTY_BUFFER
+            }
+        }
         retainedEndBuffer.clear()
     }
 
@@ -157,8 +194,17 @@ class NativePcmAudioProcessor(
         }
 
         retainedEndBytes = totalBytes - processByteCount
+        if (endTrimBytes > retainedEndBuffer.capacity()) {
+            retainedEndBuffer = if (endTrimBytes > 0) {
+                runCatching {
+                    ByteBuffer.allocateDirect(endTrimBytes).order(ByteOrder.LITTLE_ENDIAN)
+                }.getOrDefault(AudioProcessor.EMPTY_BUFFER)
+            } else {
+                AudioProcessor.EMPTY_BUFFER
+            }
+        }
         retainedEndBuffer.clear()
-        if (retainedEndBytes > 0) {
+        if (retainedEndBytes > 0 && retainedEndBuffer.capacity() >= retainedEndBytes) {
             val tail = trimCombineBuffer.duplicate().apply {
                 position(processByteCount)
                 limit(totalBytes)

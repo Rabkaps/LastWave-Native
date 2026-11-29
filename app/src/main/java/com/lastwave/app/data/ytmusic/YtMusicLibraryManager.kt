@@ -18,6 +18,7 @@ import com.lastwave.app.data.playlist.SavedPlaylist
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import com.lastwave.app.util.AppVisibility
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
@@ -109,6 +110,8 @@ class YtMusicLibraryManager @Inject constructor(
     private val artworkRetryAfter = ConcurrentHashMap<String, Long>()
     private val artworkRequestLimiter = Semaphore(4)
     private val refreshMutex = Mutex()
+    /** Last library written to disk: the 60 s poll usually fetches the same one. */
+    private var savedLibraryCache: List<YtCachedLibraryPlaylist>? = null
 
     init {
         applicationScope.launch(Dispatchers.IO) {
@@ -133,12 +136,15 @@ class YtMusicLibraryManager @Inject constructor(
             handleConnection(persistedConnection)
             auth.connection.dropWhile { it == persistedConnection }.collect(::handleConnection)
         }
-        // InnerTube has no push subscription. Short foreground-process polling
-        // gives connected playlists near-real-time behavior without importing.
+        // InnerTube has no push subscription. Foreground-process polling keeps
+        // connected playlists fresh without importing; edits made in the app
+        // refresh immediately, so a slow poll only delays changes made elsewhere.
+        // Only while a screen is shown: polling in a UI-less background
+        // process got the app killed for excessive CPU.
         applicationScope.launch {
             while (true) {
                 delay(REALTIME_REFRESH_MS)
-                if (auth.connection.value.isConnected) refresh()
+                if (AppVisibility.isVisible && auth.connection.value.isConnected) refresh()
             }
         }
     }
@@ -165,6 +171,7 @@ class YtMusicLibraryManager @Inject constructor(
         knownArtworkByRemoteId.clear()
         artworkRetryAfter.clear()
         _accountPlaylists.value = emptyList()
+        savedLibraryCache = null
         clearDiskCache()
         _libraryReady.value = true
     }
@@ -179,8 +186,11 @@ class YtMusicLibraryManager @Inject constructor(
                 // a structurally valid but empty page while auth/config is
                 // settling, so never replace the last visible snapshot with it.
                 if (fetched.isEmpty()) return@withContext
-                val stablePlaylists = publish(fetched)
-                preferences.setCachedLibraryPlaylists(stablePlaylists.map { it.toCache() })
+                val cache = publish(fetched).map { it.toCache() }
+                if (cache != savedLibraryCache) {
+                    preferences.setCachedLibraryPlaylists(cache)
+                    savedLibraryCache = cache
+                }
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {
@@ -212,11 +222,12 @@ class YtMusicLibraryManager @Inject constructor(
         val stableAccount = withLiked.map { summary ->
             val previousSummary = previous[summary.id]
             val localId = stableRemoteId(summary.id)
-            val diskArtwork = readFromDiskCache(localId)?.remoteArtworkUrl
+            // Disk last and only when needed: it decodes the whole cached track list,
+            // and this runs for every playlist on each 8 s refresh.
             val resolvedArt = summary.artworkUrl.normalizedRemoteArtwork()
                 ?: knownArtworkByRemoteId[summary.id]?.normalizedRemoteArtwork()
                 ?: (previousSummary?.artworkUrl).normalizedRemoteArtwork()
-                ?: diskArtwork.normalizedRemoteArtwork()
+                ?: readFromDiskCache(localId)?.remoteArtworkUrl.normalizedRemoteArtwork()
             if (!resolvedArt.isNullOrBlank()) {
                 knownArtworkByRemoteId[summary.id] = resolvedArt
             }
@@ -507,17 +518,13 @@ class YtMusicLibraryManager @Inject constructor(
             ?: _accountPlaylists.value.firstOrNull { stableRemoteId(it.id) == localId }?.id
             ?: return@withContext false
         val exactVideoId = track.youtubeVideoIdOrNull()
-        // Remote writes require an explicit YouTube identity on the track
-        // itself (watch URL / videoId). A fuzzy search guess must never be
-        // pushed: a wrong guess lands as a song the user never added in
-        // their YouTube playlist, and the next sync pass then pulls it back
-        // into the local copy — phantom + duplicated songs on both sides.
-        // Same rule as the sync-path push guard in YtMusicSyncManager.
-        val videoId = exactVideoId ?: return@withContext false
+        val videoId = exactVideoId ?: runCatching {
+            innerTube.findBestMatchOrNull(track.name, track.artist, prefetchStreams = false)?.videoId
+        }.getOrNull() ?: return@withContext false
         val match: YouTubeMusicTrack? = null
         if (!allowDuplicate) {
             val playlist = cachedPlaylist?.takeIf { it.tracks.isNotEmpty() } ?: loadDetail(localId)
-            if (playlist != null && playlist.tracks.any { it.matches(track, match) }) return@withContext false
+            if (playlist != null && playlist.tracks.any { it.matches(track, match) }) return@withContext true
         }
         val added = innerTube.addVideosToRemotePlaylist(remoteId, listOf(videoId))
         if (added) {
@@ -542,12 +549,6 @@ class YtMusicLibraryManager @Inject constructor(
      * mirror: no account connected, or the track carries no YouTube videoId
      * (an imported local file). Those cases must not read as errors.
      */
-    suspend fun mirrorLikeToYouTube(track: GeneratedTrack, loved: Boolean): Boolean {
-        if (!auth.connection.value.isConnected) return true
-        val videoId = track.youtubeVideoIdOrNull() ?: return true
-        return if (loved) innerTube.likeVideo(videoId) else innerTube.removeVideoLike(videoId)
-    }
-
     suspend fun findDuplicatePlaylistIds(
         localIds: Set<Long>,
         track: GeneratedTrack,
@@ -674,6 +675,38 @@ class YtMusicLibraryManager @Inject constructor(
         saved
     }
 
+    /**
+     * Deletes a connected-account playlist and removes it from LastWave's
+     * library projection. The visibility preference is written only after the
+     * remote delete succeeds, so a failed request leaves the playlist usable.
+     * YouTube Music's Liked Music is a built-in library, not a deletable
+     * playlist; deleting that row only hides it in LastWave.
+     */
+    suspend fun deleteLibraryPlaylist(localId: Long): Boolean = withContext(Dispatchers.IO) {
+        val remoteId = remoteIdsByLocalId[localId]
+            ?: details[localId]?.remotePlaylistId
+            ?: readFromDiskCache(localId)?.remotePlaylistId
+            ?: _accountPlaylists.value.firstOrNull { stableRemoteId(it.id) == localId }?.id
+            ?: return@withContext false
+
+        if (!PlaylistImportManager.isYtLikedId(remoteId) &&
+            !innerTube.deleteRemotePlaylist(remoteId.removePrefix("VL"))
+        ) {
+            return@withContext false
+        }
+
+        preferences.setLibraryPlaylistVisible(remoteId, visible = false)
+        _accountPlaylists.update { account -> account.filterNot { it.id == remoteId } }
+        remoteIdsByLocalId.remove(localId)
+        details.remove(localId)
+        ownedPlaylistCache.remove(localId)
+        File(cacheDir, "$localId.json").delete()
+        // Keep an immediate follow-up load from consuming the old combined
+        // projection and putting this row back into the screen state.
+        playlists.first { current -> current.none { it.remotePlaylistId == remoteId } }
+        true
+    }
+
     suspend fun togglePinned(localId: Long, isPinned: Boolean) {
         val remoteId = remoteIdsByLocalId[localId]
             ?: details[localId]?.remotePlaylistId
@@ -760,7 +793,7 @@ class YtMusicLibraryManager @Inject constructor(
 const val LIKED_MUSIC_ARTWORK =
     "https://www.gstatic.com/youtube/media/ytm/images/pbg/liked-songs-delhi-1200.png"
         const val PLAYLIST_CONTENT_VERSION = 2
-        const val REALTIME_REFRESH_MS = 8_000L
+        const val REALTIME_REFRESH_MS = 60_000L
         const val ARTWORK_RETRY_DELAY_MS = 5 * 60 * 1000L
         const val OWNED_PLAYLIST_CACHE_TTL_MS = 10 * 60 * 1000L
     }

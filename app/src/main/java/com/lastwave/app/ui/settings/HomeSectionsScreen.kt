@@ -15,9 +15,17 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -41,6 +49,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Category
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.NewReleases
 import androidx.compose.material.icons.filled.People
@@ -66,10 +75,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import com.lastwave.app.ui.common.ExpressiveLoadingIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -91,6 +102,7 @@ import androidx.lifecycle.viewModelScope
 import com.lastwave.app.R
 import com.lastwave.app.data.local.SettingsPreferences
 import com.lastwave.app.ui.common.ExpressiveHeader
+import com.lastwave.app.ui.common.GlassHeaderLayout
 import com.lastwave.app.ui.common.adaptiveContentWidth
 import com.lastwave.app.ui.common.safeDrawingBottomPadding
 import com.lastwave.app.ui.common.safeHorizontalContentPadding
@@ -146,8 +158,10 @@ data class UniversalSectionItem(
 )
 
 val ALL_DEFAULT_UNIVERSAL_SECTIONS: List<UniversalSectionItem> = listOf(
+    UniversalSectionItem("quick_tiles", titleRes = R.string.home_section_quick_tiles_title, subtitleRes = R.string.home_section_quick_tiles_sub, isYouTube = false, icon = Icons.Filled.Dashboard),
     UniversalSectionItem("taste_strip", titleRes = R.string.home_section_taste_strip_title, subtitleRes = R.string.home_section_taste_strip_sub, isYouTube = false, icon = Icons.Filled.Sell),
-    UniversalSectionItem("discover_new_music", rawTitle = "Discover new music", rawSubtitle = "Rotates fresh songs on refresh", isYouTube = false, icon = Icons.Filled.Explore),
+    UniversalSectionItem("discover_new_music", titleRes = R.string.home_section_discover_title, subtitleRes = R.string.home_section_discover_sub, isYouTube = false, icon = Icons.Filled.Explore),
+    UniversalSectionItem("preview_queues", titleRes = R.string.home_section_preview_queues_title, subtitleRes = R.string.home_section_preview_queues_sub, isYouTube = false, icon = Icons.Filled.QueueMusic),
     UniversalSectionItem("quick_picks", titleRes = R.string.home_section_quick_picks_title, subtitleRes = R.string.home_section_quick_picks_sub, isYouTube = false, icon = Icons.Filled.Bolt),
     UniversalSectionItem("because_you_listen_to", titleRes = R.string.home_section_because_title, subtitleRes = R.string.home_section_because_sub, isYouTube = false, icon = Icons.Filled.History),
     UniversalSectionItem("fresh_finds", titleRes = R.string.home_section_fresh_title, subtitleRes = R.string.home_section_fresh_sub, isYouTube = false, icon = Icons.Filled.Whatshot),
@@ -177,6 +191,7 @@ val ALL_DEFAULT_UNIVERSAL_SECTIONS: List<UniversalSectionItem> = listOf(
     UniversalSectionItem("yt:Live performances", rawTitle = "Live performances", rawSubtitle = "YouTube Music Section", isYouTube = true, icon = Icons.Filled.Headphones),
     UniversalSectionItem("friends_activity", titleRes = R.string.home_section_friends_title, subtitleRes = R.string.home_section_friends_sub, isYouTube = false, icon = Icons.Filled.Group),
     UniversalSectionItem("podcast_shelf", rawTitle = "Podcasts", rawSubtitle = "Popular podcast shows", isYouTube = false, icon = Icons.Filled.Mic),
+    UniversalSectionItem("moods_and_genres", titleRes = R.string.moods_title, rawSubtitle = "Browse by mood and genre", isYouTube = false, icon = Icons.Filled.Category),
     // Extra default YTM sections
     UniversalSectionItem("yt:Similar to", rawTitle = "Similar to", rawSubtitle = "YouTube Music Section", isYouTube = true, icon = Icons.Filled.Subscriptions),
     UniversalSectionItem("yt:Music video for you", rawTitle = "Music video for you", rawSubtitle = "YouTube Music Section", isYouTube = true, icon = Icons.Filled.SmartDisplay),
@@ -222,7 +237,7 @@ class HomeSectionsViewModel @Inject constructor(
             } else {
                 val itemMap = defaultList.associateBy { it.id }
                 val list = storedOrder
-                    .filter { it != "hero_greeting" && it != "infinite_radio" && it != "quick_tiles" }
+                    .filter { it != "hero_greeting" && it != "infinite_radio" }
                     .mapNotNull { itemMap[it] }
                     .toMutableList()
                 for (defaultItem in defaultList) {
@@ -244,6 +259,7 @@ class HomeSectionsViewModel @Inject constructor(
 
     fun moveSection(fromIndex: Int, toIndex: Int) {
         val current = _uiState.value
+        if (!current.isLoaded) return
         val list = current.sections.toMutableList()
         if (fromIndex !in list.indices || toIndex !in list.indices) return
         val item = list.removeAt(fromIndex)
@@ -254,6 +270,7 @@ class HomeSectionsViewModel @Inject constructor(
 
     fun moveSectionLive(fromIndex: Int, toIndex: Int) {
         val current = _uiState.value
+        if (!current.isLoaded) return
         val list = current.sections.toMutableList()
         if (fromIndex !in list.indices || toIndex !in list.indices) return
         val item = list.removeAt(fromIndex)
@@ -263,11 +280,13 @@ class HomeSectionsViewModel @Inject constructor(
 
     fun commitOrder() {
         val current = _uiState.value
+        if (!current.isLoaded) return
         saveState(current.sections, current.hiddenSections, current.pinnedSections)
     }
 
     fun toggleVisibility(id: String, visible: Boolean) {
         val current = _uiState.value
+        if (!current.isLoaded) return
         val newHidden = if (visible) current.hiddenSections - id else current.hiddenSections + id
         _uiState.update { it.copy(hiddenSections = newHidden) }
         saveState(current.sections, newHidden, current.pinnedSections)
@@ -275,6 +294,7 @@ class HomeSectionsViewModel @Inject constructor(
 
     fun togglePin(id: String) {
         val current = _uiState.value
+        if (!current.isLoaded) return
         val isCurrentlyPinned = id in current.pinnedSections
         val newPinned = if (isCurrentlyPinned) current.pinnedSections - id else current.pinnedSections + id
         val list = current.sections.toMutableList()
@@ -291,11 +311,13 @@ class HomeSectionsViewModel @Inject constructor(
 
     fun showAll() {
         val current = _uiState.value
+        if (!current.isLoaded) return
         _uiState.update { it.copy(hiddenSections = emptySet()) }
         saveState(current.sections, emptySet(), current.pinnedSections)
     }
 
     fun resetAll() {
+        if (!_uiState.value.isLoaded) return
         val defaultList = ALL_DEFAULT_UNIVERSAL_SECTIONS
         _uiState.value = UiState(
             sections = defaultList,
@@ -332,44 +354,51 @@ fun HomeSectionsScreen(
         modifier = Modifier.fillMaxSize(),
         contentAlignment = Alignment.TopCenter,
     ) {
-        Column(
+        GlassHeaderLayout(
             modifier = Modifier
                 .fillMaxSize()
                 .adaptiveContentWidth(maxWidth = 860.dp)
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)),
-        ) {
+            header = { headerModifier, headerBackdrop ->
             ExpressiveHeader(
+                modifier = headerModifier,
+                backdrop = headerBackdrop,
                 title = stringResource(R.string.settings_home_sections),
-                subtitle = stringResource(
+                subtitle = if (uiState.isLoaded) stringResource(
                     R.string.home_sections_visible,
                     visibleCount,
                     uiState.sections.size,
-                ),
+                ) else null,
                 onBack = onBack,
                 actions = {
                     TextButton(onClick = {
                         viewModel.showAll()
-                    }, enabled = uiState.hiddenSections.isNotEmpty()) {
+                    }, enabled = uiState.isLoaded && uiState.hiddenSections.isNotEmpty()) {
                         Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("Show all")
                     }
                     TextButton(onClick = {
                         viewModel.resetAll()
-                    }) {
+                    }, enabled = uiState.isLoaded) {
                         Icon(Icons.Filled.RestartAlt, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("Reset")
                     }
                 },
             )
+            },
+        ) { headerInset ->
+        Column(Modifier.fillMaxSize().padding(top = headerInset)) {
 
-            Text(
-                text = "Drag the handle to reorder sections, pin favorites to top, and toggle visibility for both LastWave and YouTube Music shelves.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
-            )
+            if (!uiState.isLoaded) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    ExpressiveLoadingIndicator()
+                }
+                return@Column
+            }
+
+            Spacer(Modifier.height(4.dp))
 
             val listState = rememberLazyListState()
             val haptics = LocalHapticFeedback.current
@@ -563,6 +592,7 @@ fun HomeSectionsScreen(
                     }
                 }
             }
+        }
         }
     }
 }

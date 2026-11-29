@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -40,12 +41,19 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Outline
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 
 
@@ -67,10 +75,10 @@ import androidx.compose.ui.unit.dp
  */
 enum class GroupPosition { SINGLE, TOP, MIDDLE, BOTTOM }
 
-val GroupOuterRadius = 28.dp
+val GroupOuterRadius = 22.dp
 val GroupInnerRadius = 6.dp
 val GroupGap = 3.dp
-private val GroupIconBadgeShape = RoundedCornerShape(14.dp)
+internal val GroupIconBadgeShape = RoundedCornerShape(14.dp)
 
 fun groupShape(
     position: GroupPosition,
@@ -95,6 +103,74 @@ fun groupPositionFor(index: Int, count: Int): GroupPosition = when {
     index == 0 -> GroupPosition.TOP
     index == count - 1 -> GroupPosition.BOTTOM
     else -> GroupPosition.MIDDLE
+}
+
+/**
+ * Custom viewport clip shape for scrollable lists of grouped/card content.
+ *
+ * When rows or cards scroll up and pass under pinned headers, search bars, or buttons,
+ * this shape clips the top boundary of the scrolling content with smooth rounded corners
+ * (radius [cornerRadius]) at the horizontal margins ([horizontalInset]), preventing sharp
+ * 90° boxy cuts when scrolling.
+ */
+class TopCurvedSectionClipShape(
+    val horizontalInset: Dp = 16.dp,
+    val cornerRadius: Dp = GroupOuterRadius,
+    val topInset: Dp = 0.dp,
+) : Shape {
+    override fun createOutline(
+        size: Size,
+        layoutDirection: LayoutDirection,
+        density: Density,
+    ): Outline {
+        val insetPx = with(density) { horizontalInset.toPx() }
+        val radiusPx = with(density) { cornerRadius.toPx() }
+        val topOffsetPx = with(density) { topInset.toPx() }
+        val left = insetPx
+        val right = size.width - insetPx
+        if (right <= left || size.height <= topOffsetPx) {
+            return Outline.Rectangle(Rect(0f, 0f, size.width, size.height))
+        }
+        val r = radiusPx.coerceAtMost((right - left) / 2f).coerceAtMost(size.height - topOffsetPx)
+
+        val path = Path().apply {
+            moveTo(0f, size.height)
+            lineTo(0f, topOffsetPx + r)
+            lineTo(left, topOffsetPx + r)
+            arcTo(
+                rect = Rect(left, topOffsetPx, left + 2f * r, topOffsetPx + 2f * r),
+                startAngleDegrees = 180f,
+                sweepAngleDegrees = 90f,
+                forceMoveTo = false,
+            )
+            lineTo(right - r, topOffsetPx)
+            arcTo(
+                rect = Rect(right - 2f * r, topOffsetPx, right, topOffsetPx + 2f * r),
+                startAngleDegrees = 270f,
+                sweepAngleDegrees = 90f,
+                forceMoveTo = false,
+            )
+            lineTo(size.width, topOffsetPx + r)
+            lineTo(size.width, size.height)
+            close()
+        }
+        return Outline.Generic(path)
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is TopCurvedSectionClipShape) return false
+        return horizontalInset == other.horizontalInset &&
+            cornerRadius == other.cornerRadius &&
+            topInset == other.topInset
+    }
+
+    override fun hashCode(): Int {
+        var result = horizontalInset.hashCode()
+        result = 31 * result + cornerRadius.hashCode()
+        result = 31 * result + topInset.hashCode()
+        return result
+    }
 }
 
 /**
@@ -171,7 +247,7 @@ fun ExpressiveGroupRow(
     Card(
         onClick = onClick,
         shape = shape,
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
         // 0dp deliberately: Material3's Card blends a primary-tinted alpha
         // layer on top of containerColor above 0dp tonalElevation, which
         // read as a second, unintended layer behind these rows' own tonal
@@ -186,11 +262,16 @@ fun ExpressiveGroupRow(
             },
     ) {
         Row(
-            Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = 16.dp, vertical = 12.dp),
+            Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            GroupIconBadge(icon, iconContainer, iconTint)
-            Spacer(Modifier.width(14.dp))
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (danger) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(24.dp),
+            )
+            Spacer(Modifier.width(16.dp))
             Column(Modifier.weight(1f)) {
                 Text(
                     title,
@@ -250,7 +331,7 @@ fun ExpressiveGroupTrackRow(
     Card(
         shape = shape,
         colors = CardDefaults.cardColors(
-            containerColor = if (isPlaying) playingContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+            containerColor = if (isPlaying) playingContainer else MaterialTheme.colorScheme.surfaceContainer,
         ),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
         modifier = modifier
@@ -328,9 +409,13 @@ fun ExpressiveGroupToggleRow(
             Switch(
                 checked = checked,
                 onCheckedChange = onCheckedChange,
-                thumbContent = if (checked) {
-                    { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(SwitchDefaults.IconSize)) }
-                } else null,
+                thumbContent = {
+                    Icon(
+                        imageVector = if (checked) Icons.Filled.Check else Icons.Filled.Close,
+                        contentDescription = null,
+                        modifier = Modifier.size(SwitchDefaults.IconSize),
+                    )
+                },
             )
         },
     )
@@ -366,7 +451,7 @@ fun ExpressiveGroupSelectRow(
         targetValue = if (selected) {
             MaterialTheme.colorScheme.primaryContainer
         } else {
-            MaterialTheme.colorScheme.surfaceContainerHigh
+            MaterialTheme.colorScheme.surfaceContainer
         },
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
         label = "groupSelectRowBg",

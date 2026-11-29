@@ -1,11 +1,6 @@
 package com.lastwave.app.ui.download
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -32,6 +27,7 @@ import androidx.compose.material3.surfaceColorAtElevation
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -89,27 +85,11 @@ fun DraggableDownloadOverlay(
             var offsetX by remember { mutableFloatStateOf(maxMarginX) }
             var offsetY by remember { mutableFloatStateOf(with(density) { 140.dp.toPx() }) }
             var isDragging by remember { mutableStateOf(false) }
+            LaunchedEffect(minMarginX, maxMarginX, minMarginY, maxMarginY) {
+                offsetX = offsetX.coerceIn(minMarginX, maxMarginX)
+                offsetY = offsetY.coerceIn(minMarginY, maxMarginY)
+            }
             var dragDistance by remember { mutableFloatStateOf(0f) }
-
-            val infiniteTransition = rememberInfiniteTransition(label = "download_pulse")
-            val pulseScale by infiniteTransition.animateFloat(
-                initialValue = 1.0f,
-                targetValue = 1.08f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(900, easing = FastOutSlowInEasing),
-                    repeatMode = RepeatMode.Reverse,
-                ),
-                label = "scale_pulse",
-            )
-            val arrowTranslation by infiniteTransition.animateFloat(
-                initialValue = -2f,
-                targetValue = 3f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(700, easing = FastOutSlowInEasing),
-                    repeatMode = RepeatMode.Reverse,
-                ),
-                label = "arrow_bounce",
-            )
 
             Box(
                 modifier = Modifier
@@ -120,7 +100,7 @@ fun DraggableDownloadOverlay(
                         indication = null,
                         onClick = onOpenDownloads
                     )
-                    .pointerInput(Unit) {
+                    .pointerInput(minMarginX, maxMarginX, minMarginY, maxMarginY) {
                         detectDragGestures(
                             onDragStart = {
                                 isDragging = true
@@ -129,7 +109,7 @@ fun DraggableDownloadOverlay(
                             onDragEnd = {
                                 isDragging = false
                                 if (dragDistance < 15f) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    haptic.performHapticFeedback(HapticFeedbackType.GestureEnd)
                                     onOpenDownloads()
                                 }
                             },
@@ -191,7 +171,6 @@ fun DraggableDownloadOverlay(
                             )
                         }
 
-                        // Animated Download Icon
                         Icon(
                             imageVector = Icons.Filled.Download,
                             contentDescription = "Downloads in progress",
@@ -199,9 +178,9 @@ fun DraggableDownloadOverlay(
                             modifier = Modifier
                                 .size(24.dp)
                                 .graphicsLayer {
-                                    translationY = arrowTranslation
-                                    scaleX = if (isDragging) 1.15f else pulseScale
-                                    scaleY = if (isDragging) 1.15f else pulseScale
+                                    val scale = if (isDragging) 1.15f else 1f
+                                    scaleX = scale
+                                    scaleY = scale
                                 },
                         )
                     }

@@ -16,6 +16,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -23,21 +24,25 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
-import coil.ImageLoader
+import coil.imageLoader
 import coil.request.ImageRequest
 import coil.request.SuccessResult
 import com.lastwave.app.playback.PlayableTrack
@@ -178,16 +183,17 @@ private const val TWIST_REACH = 1.0f
 private const val BLUR_FRACTION = 0.18f
 private const val BLUR_SIGMA_MIN = 80f
 private const val BLUR_SIGMA_MAX = 360f
+private const val FLUID_CANVAS_DP = 100
 
 private const val TEXTURE_PX = 256
 private const val TEXTURE_CACHE = 3
 private const val CROSSFADE_MS = 1400
 private const val APPEAR_MS = 800
-private const val FRAME_SECONDS = 1f / 30f
+private const val FRAME_INTERVAL_MS = 66L
 
 private val textureCache = LinkedHashMap<String, Bitmap>()
 
-private suspend fun loadTexture(context: Context, url: String, preBlur: Boolean = false): Bitmap? = withContext(Dispatchers.IO) {
+internal suspend fun loadTexture(context: Context, url: String, preBlur: Boolean = false): Bitmap? = withContext(Dispatchers.IO) {
     val cacheKey = if (preBlur) "$url-preblurred" else url
     synchronized(textureCache) {
         textureCache.remove(cacheKey)?.also { textureCache[cacheKey] = it }
@@ -198,7 +204,7 @@ private suspend fun loadTexture(context: Context, url: String, preBlur: Boolean 
         .size(TEXTURE_PX)
         .allowHardware(false)
         .build()
-    val loader = ImageLoader(context)
+    val loader = context.imageLoader
     val result = runCatching { loader.execute(request) }.getOrNull()
     var bitmap = ((result as? SuccessResult)?.drawable as? BitmapDrawable)?.bitmap ?: return@withContext null
 
@@ -221,10 +227,44 @@ internal fun fluidBlurSigma(width: Float, height: Float, extraBlur: Boolean = fa
         if (extraBlur) 720f else BLUR_SIGMA_MAX
     )
 
+/**
+ * Draws the content on a ~100 dp canvas blurred by [sigma] (canvas px; gets the full size and the
+ * downscale) and scales it up to fill. Lyra renders its flow the same way: the output is blurred to
+ * colour, so the low resolution never shows, and a full-screen shader + blur at 15 Hz kept a Helio
+ * G85 at 34 ms frames.
+ */
+internal fun Modifier.lowResBlurLayer(sigma: (w: Int, h: Int, scale: Float) -> Float): Modifier =
+    layout { measurable, constraints ->
+        val w = constraints.maxWidth
+        val h = constraints.maxHeight
+        val scale = (maxOf(w, h) / FLUID_CANVAS_DP.dp.toPx()).coerceAtLeast(1f)
+        val sw = (w / scale).toInt().coerceAtLeast(1)
+        val sh = (h / scale).toInt().coerceAtLeast(1)
+        val placeable = measurable.measure(Constraints.fixed(sw, sh))
+        val blur = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val s = sigma(w, h, scale)
+            runCatching { RenderEffect.createBlurEffect(s, s, Shader.TileMode.CLAMP).asComposeRenderEffect() }.getOrNull()
+        } else {
+            null
+        }
+        layout(w, h) {
+            placeable.placeWithLayer(0, 0) {
+                scaleX = w.toFloat() / sw
+                scaleY = h.toFloat() / sh
+                transformOrigin = TransformOrigin(0f, 0f)
+                renderEffect = blur
+            }
+        }
+    }
+
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
 private class AgslFluidRenderer {
     private val shader = RuntimeShader(FLUID_AGSL)
     private val paint = Paint()
+    private var lastCur: Bitmap? = null
+    private var lastCurShader: BitmapShader? = null
+    private var lastPrev: Bitmap? = null
+    private var lastPrevShader: BitmapShader? = null
 
     fun render(
         canvas: android.graphics.Canvas,
@@ -238,8 +278,18 @@ private class AgslFluidRenderer {
         extraBlur: Boolean = false,
     ) {
         val copies = fluidCopies(width, height, seconds, seed)
-        val curShader = BitmapShader(current, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
-        val prevShader = BitmapShader(previous, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+        val curShader = if (current === lastCur && lastCurShader != null) {
+            lastCurShader!!
+        } else {
+            lastCur = current
+            BitmapShader(current, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).also { lastCurShader = it }
+        }
+        val prevShader = if (previous === lastPrev && lastPrevShader != null) {
+            lastPrevShader!!
+        } else {
+            lastPrev = previous
+            BitmapShader(previous, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).also { lastPrevShader = it }
+        }
         shader.setInputShader("curArt", curShader)
         shader.setInputShader("prevArt", prevShader)
         shader.setFloatUniform("curArtSize", current.width.toFloat(), current.height.toFloat())
@@ -296,19 +346,33 @@ fun isFluidSupported(): Boolean {
 @Composable
 fun FluidArtworkBackground(
     track: PlayableTrack,
+    isPlaying: Boolean,
     modifier: Modifier = Modifier,
     extraBlur: Boolean = false,
     rotatingBackgroundEnabled: Boolean = true,
     lyricsRotatingBackgroundEnabled: Boolean = false,
-    artworkViewModel: ArtworkViewModel = hiltViewModel(),
+    fluidBeatSyncEnabled: Boolean = false,
+    artworkViewModel: ArtworkViewModel = com.lastwave.app.ui.common.LocalArtworkViewModel.current ?: hiltViewModel(),
     fallback: @Composable () -> Unit,
 ) {
+    // Also switches the analyser off when the setting is turned off: the
+    // beat-sync background that would reset it has left composition by then.
+    // Cleared on dispose too, or the audio thread kept analysing every sample after the player closed.
+    DisposableEffect(fluidBeatSyncEnabled) {
+        com.lastwave.app.playback.rhythm.FluidRhythmEngine.isEnabled = fluidBeatSyncEnabled
+        onDispose { com.lastwave.app.playback.rhythm.FluidRhythmEngine.isEnabled = false }
+    }
     val fluidSupported = isFluidSupported()
     val isEnabled = if (extraBlur) lyricsRotatingBackgroundEnabled && rotatingBackgroundEnabled else rotatingBackgroundEnabled
     if (!isEnabled || !fluidSupported) {
         Box(modifier) {
             fallback()
         }
+        return
+    }
+    // Lyra's flow needs AGSL; older devices keep the default fluid.
+    if (fluidBeatSyncEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        BeatSyncFluidArtworkBackground(track, isPlaying, modifier, extraBlur, artworkViewModel, fallback)
         return
     }
 
@@ -378,22 +442,21 @@ fun FluidArtworkBackground(
     }
 
     var seconds by remember { mutableFloatStateOf(0f) }
-    var cachedSigma by remember { mutableFloatStateOf(0f) }
-    var cachedRenderEffect by remember { mutableStateOf<androidx.compose.ui.graphics.RenderEffect?>(null) }
-    val shouldPauseLoop = extraBlur && !lyricsRotatingBackgroundEnabled
-    LaunchedEffect(!shouldPauseLoop) {
-        if (shouldPauseLoop) return@LaunchedEffect
-        var last = 0L
-        var pending = 0f
+    val windowActive = rememberPlayerWindowActive()
+    val motionActive = isPlaying && windowActive
+    // Paused or obscured: hold the current pose. Animating the full-screen shader
+    // + blur while paused or under the shade used most of a CPU core.
+    LaunchedEffect(motionActive) {
+        if (!motionActive) return@LaunchedEffect
+        // Each step redraws the whole blurred screen and the 60 ms seek-bar
+        // ticker adds its own frames, so 30 Hz kept the full player at every
+        // vsync. Steps at 15 Hz move < 30 px under an 80+ px blur: no visible change.
+        var last = withFrameNanos { it }
         while (true) {
-            withFrameNanos { now ->
-                if (last != 0L) pending += ((now - last) / 1_000_000_000f).coerceIn(0f, 0.1f)
-                last = now
-            }
-            if (pending >= FRAME_SECONDS) {
-                seconds += pending
-                pending = 0f
-            }
+            delay(FRAME_INTERVAL_MS)
+            val now = withFrameNanos { it }
+            seconds += ((now - last) / 1_000_000_000f).coerceIn(0f, 0.1f)
+            last = now
         }
     }
 
@@ -406,21 +469,9 @@ fun FluidArtworkBackground(
             Box(
                 Modifier
                     .fillMaxSize()
-                    .graphicsLayer {
-                        alpha = appear.value
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                            val sigma = fluidBlurSigma(size.width, size.height, extraBlur)
-                            if (sigma != cachedSigma || cachedRenderEffect == null) {
-                                cachedSigma = sigma
-                                cachedRenderEffect = runCatching {
-                                    RenderEffect
-                                        .createBlurEffect(sigma, sigma, Shader.TileMode.CLAMP)
-                                        .asComposeRenderEffect()
-                                }.getOrNull()
-                            }
-                            renderEffect = cachedRenderEffect
-                        }
-                    }
+                    .graphicsLayer { alpha = appear.value }
+                    // Sigma from the FULL size, then scaled, so the blur matches the full-res look.
+                    .lowResBlurLayer { w, h, scale -> fluidBlurSigma(w.toFloat(), h.toFloat(), extraBlur) / scale }
                     .drawBehind {
                         val cur = current ?: return@drawBehind
                         val prv = previous ?: cur

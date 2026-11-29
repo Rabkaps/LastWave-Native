@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -35,7 +36,6 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -48,6 +48,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
+import com.lastwave.app.ui.common.ExpressiveInlineLoadingIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -126,7 +127,7 @@ fun YouTubeImportSheet(
         scope.launch {
             try {
                 val saved = importManager.importYouTubePlaylist(pl, selected)
-                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                haptic.performHapticFeedback(HapticFeedbackType.Confirm)
                 onImportSuccess(saved)
                 onDismiss()
             } catch (e: Exception) {
@@ -232,13 +233,13 @@ fun YouTubeImportSheet(
                 Button(
                     onClick = { fetchPlaylist() },
                     enabled = urlInput.isNotBlank() && !isLoading,
-                    shape = CircleShape,
+                    shapes = ButtonDefaults.shapes(),
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(48.dp),
                 ) {
                     if (isLoading) {
-                        CircularProgressIndicator(modifier = Modifier.size(20.dp), color = MaterialTheme.colorScheme.onPrimary, strokeWidth = 2.dp)
+                        ExpressiveInlineLoadingIndicator(size = 20.dp, color = MaterialTheme.colorScheme.onPrimary)
                         Spacer(Modifier.width(8.dp))
                         Text(stringResource(R.string.ytimport_fetching))
                     } else {
@@ -304,7 +305,7 @@ fun YouTubeImportSheet(
                         .heightIn(max = 240.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    items(pl.tracks, key = { it.videoId }) { track ->
+                    itemsIndexed(pl.tracks, key = { index, track -> "${track.videoId}_$index" }) { _, track ->
                         val isSelected = track.videoId in selectedVideoIds
                         Row(
                             modifier = Modifier
@@ -348,13 +349,13 @@ fun YouTubeImportSheet(
                 Button(
                     onClick = { startImport() },
                     enabled = selectedVideoIds.isNotEmpty() && !isImporting,
-                    shape = CircleShape,
+                    shapes = ButtonDefaults.shapes(),
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(48.dp),
                 ) {
                     if (isImporting) {
-                        CircularProgressIndicator(modifier = Modifier.size(20.dp), color = MaterialTheme.colorScheme.onPrimary, strokeWidth = 2.dp)
+                        ExpressiveInlineLoadingIndicator(size = 20.dp, color = MaterialTheme.colorScheme.onPrimary)
                         Spacer(Modifier.width(8.dp))
                         Text(stringResource(R.string.ytimport_importing))
                     } else {

@@ -1,6 +1,7 @@
 package com.lastwave.app.data.repository
 
 import com.lastwave.app.data.local.SessionPreferences
+import com.lastwave.app.data.local.awaitLoadedSession
 import com.lastwave.app.data.model.AlbumPageData
 import com.lastwave.app.data.model.ArtistAlbumItem
 import com.lastwave.app.data.music.InnerTubeMusicApi
@@ -9,7 +10,6 @@ import com.lastwave.app.playback.PlayableTrack
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
@@ -87,39 +87,63 @@ class AlbumRepository @Inject constructor(
 
                 val finalTitle = ytData?.title?.takeIf(String::isNotBlank) ?: cleanTitle.ifBlank { "Album" }
                 val finalArtist = ytData?.artist?.takeIf(String::isNotBlank) ?: cleanArtist.ifBlank { "Various Artists" }
-                val artwork = ytData?.artworkUrl
+                var tracks = ytData?.tracks.orEmpty()
+                val artwork = ytData?.artworkUrl?.takeIf(String::isNotBlank)
+                    ?: tracks.firstNotNullOfOrNull { it.artworkUrl?.takeIf(String::isNotBlank) }
                 val description = ytData?.description?.takeIf(String::isNotBlank)
                 val releaseYear = ytData?.releaseYear
-
-                var tracks = ytData?.tracks.orEmpty()
 
                 // Fallback: only when the album page itself yielded no tracks,
                 // and only with songs strictly matching this album/artist.
                 // Mapping raw search hits 1:1 used to render a single random
                 // song (or unrelated songs) as the whole "tracklist".
                 if (tracks.isEmpty() && finalTitle.isNotBlank()) {
-                    val songs = runCatching {
-                        innerTube.searchSongs("$finalTitle $finalArtist", limit = 20)
-                    }.getOrDefault(emptyList())
+                    if (resolvedId != null && (resolvedId.startsWith("VL") || resolvedId.startsWith("PL"))) {
+                        val playlistResult = runCatching { innerTube.fetchPlaylist(resolvedId) }.getOrNull()
+                        if (playlistResult != null && playlistResult.tracks.isNotEmpty()) {
+                            tracks = playlistResult.tracks.map { track ->
+                                PlayableTrack(
+                                    title = track.title,
+                                    artist = track.artist.takeUnless { it == "Unknown artist" } ?: finalArtist,
+                                    album = track.album?.takeIf(String::isNotBlank) ?: finalTitle,
+                                    artworkUrl = track.artworkUrl ?: artwork,
+                                    videoId = track.videoId,
+                                    durationMs = track.durationSeconds?.takeIf { it > 0 }?.times(1_000L),
+                                )
+                            }
+                        }
+                    }
 
-                    tracks = songs.filter { track ->
-                        if (track.videoId.isBlank()) return@filter false
-                        val artistOk = track.artist.equals(finalArtist, ignoreCase = true) ||
-                            com.lastwave.app.util.ArtistHelper.splitArtists(track.artist)
-                                .any { it.equals(finalArtist, ignoreCase = true) } ||
-                            finalArtist.contains(track.artist, ignoreCase = true) ||
-                            track.artist.equals("Unknown artist", ignoreCase = true)
-                        val albumOk = track.album.equals(finalTitle, ignoreCase = true) ||
-                            (track.album.isNullOrBlank() && track.title.equals(finalTitle, ignoreCase = true))
-                        artistOk && albumOk
-                    }.map { track ->
-                        PlayableTrack(
-                            title = track.title,
-                            artist = track.artist.takeUnless { it == "Unknown artist" } ?: finalArtist,
-                            album = track.album?.takeIf(String::isNotBlank) ?: finalTitle,
-                            artworkUrl = track.artworkUrl ?: artwork,
-                            videoId = track.videoId,
-                        )
+                    if (tracks.isEmpty()) {
+                        val songs = runCatching {
+                            innerTube.searchSongs("$finalTitle $finalArtist", limit = 20)
+                        }.getOrDefault(emptyList())
+
+                        tracks = songs.filter { track ->
+                            if (track.videoId.isBlank()) return@filter false
+                            val lowerTitle = track.title.lowercase()
+                            val isCoverOrReaction = lowerTitle.contains("cover") || lowerTitle.contains("reaction") ||
+                                lowerTitle.contains("tutorial") || lowerTitle.contains("lesson")
+                            if (isCoverOrReaction && !finalTitle.lowercase().contains("cover")) return@filter false
+
+                            val artistOk = track.artist.equals(finalArtist, ignoreCase = true) ||
+                                com.lastwave.app.util.ArtistHelper.splitArtists(track.artist)
+                                    .any { it.equals(finalArtist, ignoreCase = true) } ||
+                                finalArtist.contains(track.artist, ignoreCase = true) ||
+                                track.artist.equals("Unknown artist", ignoreCase = true)
+                            val albumOk = track.album.equals(finalTitle, ignoreCase = true) ||
+                                (track.album.isNullOrBlank() && track.title.equals(finalTitle, ignoreCase = true))
+                            artistOk && albumOk
+                        }.map { track ->
+                            PlayableTrack(
+                                title = track.title,
+                                artist = track.artist.takeUnless { it == "Unknown artist" } ?: finalArtist,
+                                album = track.album?.takeIf(String::isNotBlank) ?: finalTitle,
+                                artworkUrl = track.artworkUrl ?: artwork,
+                                videoId = track.videoId,
+                                durationMs = track.durationSeconds?.takeIf { it > 0 }?.times(1_000L),
+                            )
+                        }
                     }
                 }
 
@@ -165,7 +189,7 @@ class AlbumRepository @Inject constructor(
     )
 
     private suspend fun fetchLastFmAlbumInfo(albumTitle: String, artistName: String): LastFmAlbumMeta? {
-        val session = runCatching { sessionPreferences.session.first() }.getOrNull()
+        val session = runCatching { sessionPreferences.awaitLoadedSession() }.getOrNull()
         // No shared key: without a personal key the YT Music path below is used.
         val apiKey = session?.apiKey?.takeIf(String::isNotBlank) ?: return null
 
