@@ -3723,7 +3723,7 @@ private fun WearWatchNodeCard(
                 )
             }
             Icon(
-                Icons.AutoMirrored.Filled.ArrowForwardIos,
+                Icons.AutoMirrored.Rounded.ArrowForwardIos,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
                 modifier = Modifier.size(14.dp),
@@ -4004,7 +4004,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.wearOsSettingsItems(
             SettingsGroup(rowCount = 3) { index, position ->
                 when (index) {
                     0 -> SettingsActionCard(
-                        icon = Icons.Filled.QueueMusic,
+                        icon = Icons.Rounded.QueueMusic,
                         iconContainer = MaterialTheme.colorScheme.primaryContainer,
                         iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
                         title = "Synced playlists",
@@ -4013,7 +4013,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.wearOsSettingsItems(
                         position = position,
                     )
                     1 -> SettingsActionCard(
-                        icon = Icons.Filled.CloudDownload,
+                        icon = Icons.Rounded.CloudDownload,
                         iconContainer = MaterialTheme.colorScheme.secondaryContainer,
                         iconTint = MaterialTheme.colorScheme.onSecondaryContainer,
                         title = "Cache limit",

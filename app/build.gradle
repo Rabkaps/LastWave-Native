@@ -393,7 +393,7 @@ android {
         ignoreWarnings true
     }
 
-    if (providers.gradleProperty("androidTv").orNull.toBoolean()) {
+    if (providers.gradleProperty("androidTv").orNull == "true") {
         sourceSets {
             main {
                 java.srcDir("src/tv/java")
