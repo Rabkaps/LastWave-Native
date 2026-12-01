@@ -16,7 +16,6 @@ __pycache__/
 build/
 **/build/
 .gradle/
-.gradle-home/
 
 # Android Studio / IntelliJ IDEA
 .idea/
