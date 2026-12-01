@@ -1,287 +1,239 @@
 package com.lastwave.wear.sync
 
 import android.content.Context
+import android.net.Uri
 import android.util.Log
-import com.google.android.gms.tasks.Tasks
 import com.google.android.gms.wearable.CapabilityClient
+import com.google.android.gms.wearable.DataClient
+import com.google.android.gms.wearable.DataMapItem
 import com.google.android.gms.wearable.Node
 import com.google.android.gms.wearable.Wearable
 import com.lastwave.core.sync.PlaybackCommand
+import com.lastwave.core.sync.WearLyricsRequest
+import com.lastwave.core.sync.WearPlaybackState
 import com.lastwave.core.sync.WearPlaylistTracksRequest
+import com.lastwave.core.sync.WearPlaylistTracksResponse
+import com.lastwave.core.sync.WearPlaylistsPayload
+import com.lastwave.core.sync.WearQueuePayload
 import com.lastwave.core.sync.WearStreamResolveRequest
 import com.lastwave.core.sync.WearStreamResolveResponse
+import com.lastwave.core.sync.WearYtAuthPayload
 import com.lastwave.core.sync.WearableProtocol
+import com.lastwave.wear.data.WearRepository
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 private const val TAG = "WearSyncClient"
 
 class WearSyncClient(
-    private val context: Context
+    context: Context,
+    private val repository: WearRepository,
 ) {
     private val messageClient = Wearable.getMessageClient(context)
     private val capabilityClient = Wearable.getCapabilityClient(context)
     private val nodeClient = Wearable.getNodeClient(context)
-    private val json = Json { ignoreUnknownKeys = true }
     private val dataClient = Wearable.getDataClient(context)
+    private val json = Json { ignoreUnknownKeys = true }
 
-    /**
-     * Loads locally cached DataItems instantly from Wearable DataClient storage without network wait.
-     */
-    suspend fun loadLocalCachedDataItems() = withContext(Dispatchers.IO) {
+    private val pendingStreamResolutions = ConcurrentHashMap<String, CompletableDeferred<WearStreamResolveResponse>>()
+
+    suspend fun loadCachedDataItems() = withContext(Dispatchers.IO) {
         runCatching {
-            val uriPlaylists = android.net.Uri.parse("wear://*" + WearableProtocol.PATH_SYNCED_PLAYLISTS)
-            val dataItemBuffer = Tasks.await(dataClient.getDataItems(uriPlaylists))
-            for (item in dataItemBuffer) {
-                val dataMap = com.google.android.gms.wearable.DataMapItem.fromDataItem(item).dataMap
-                val jsonStr = dataMap.getString("payload")
-                if (!jsonStr.isNullOrBlank()) {
-                    val payload = json.decodeFromString<com.lastwave.core.sync.WearPlaylistsPayload>(jsonStr)
-                    WearDataLayerListenerService.updateSyncedPlaylists(payload.playlists)
+            val buffer = dataClient.getDataItems(Uri.parse("wear://*${WearableProtocol.PATH_PLAYBACK_STATE}")).await()
+            buffer.use { items ->
+                for (item in items) {
+                    val payload = DataMapItem.fromDataItem(item).dataMap.getString("payload") ?: continue
+                    if (payload.isNotBlank()) {
+                        repository.updatePhonePlaybackState(json.decodeFromString<WearPlaybackState>(payload))
+                    }
                 }
             }
-            dataItemBuffer.release()
         }
-
         runCatching {
-            val uriPlayback = android.net.Uri.parse("wear://*" + WearableProtocol.PATH_PLAYBACK_STATE)
-            val dataItemBuffer = Tasks.await(dataClient.getDataItems(uriPlayback))
-            for (item in dataItemBuffer) {
-                val dataMap = com.google.android.gms.wearable.DataMapItem.fromDataItem(item).dataMap
-                val jsonStr = dataMap.getString("payload")
-                if (!jsonStr.isNullOrBlank()) {
-                    val state = json.decodeFromString<com.lastwave.core.sync.WearPlaybackState>(jsonStr)
-                    WearDataLayerListenerService.updatePhonePlaybackState(state)
+            val buffer = dataClient.getDataItems(Uri.parse("wear://*${WearableProtocol.PATH_QUEUE_STATE}")).await()
+            buffer.use { items ->
+                for (item in items) {
+                    val payload = DataMapItem.fromDataItem(item).dataMap.getString("payload") ?: continue
+                    if (payload.isNotBlank()) {
+                        repository.updatePhoneQueue(json.decodeFromString<WearQueuePayload>(payload))
+                    }
                 }
             }
-            dataItemBuffer.release()
+        }
+        runCatching {
+            val buffer = dataClient.getDataItems(Uri.parse("wear://*${WearableProtocol.PATH_SYNCED_PLAYLISTS}")).await()
+            buffer.use { items ->
+                for (item in items) {
+                    val payload = DataMapItem.fromDataItem(item).dataMap.getString("payload") ?: continue
+                    if (payload.isNotBlank()) {
+                        repository.updateSyncedPlaylists(json.decodeFromString<WearPlaylistsPayload>(payload).playlists)
+                    }
+                }
+            }
+        }
+        runCatching {
+            val buffer = dataClient.getDataItems(
+                Uri.parse("wear://*${WearableProtocol.PATH_PLAYLIST_SNAPSHOT_PREFIX}"),
+                DataClient.FILTER_PREFIX,
+            ).await()
+            buffer.use { items ->
+                for (item in items) {
+                    val payload = DataMapItem.fromDataItem(item).dataMap.getString("payload") ?: continue
+                    if (payload.isNotBlank()) {
+                        val resp = json.decodeFromString<WearPlaylistTracksResponse>(payload)
+                        repository.updatePlaylistTracks(resp.playlistId, resp.tracks)
+                    }
+                }
+            }
+        }
+        runCatching {
+            val buffer = dataClient.getDataItems(Uri.parse("wear://*${WearableProtocol.PATH_YT_AUTH}")).await()
+            buffer.use { items ->
+                for (item in items) {
+                    val payload = DataMapItem.fromDataItem(item).dataMap.getString("payload") ?: continue
+                    if (payload.isNotBlank()) {
+                        repository.updateYtAuth(json.decodeFromString<WearYtAuthPayload>(payload))
+                    }
+                }
+            }
         }
     }
 
-
-    /**
-     * Resolves connected phone nodes, using CapabilityClient with fallback to NodeClient.
-     */
     suspend fun getConnectedPhoneNodes(): Set<Node> = withContext(Dispatchers.IO) {
-        try {
-            val capabilityInfo = Tasks.await(
-                capabilityClient.getCapability(
-                    WearableProtocol.CAPABILITY_PHONE_APP,
-                    CapabilityClient.FILTER_REACHABLE
-                )
-            )
-            if (capabilityInfo.nodes.isNotEmpty()) {
-                return@withContext capabilityInfo.nodes
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to query capability: ${e.message}")
-        }
+        val capNodes = runCatching {
+            capabilityClient.getCapability(
+                WearableProtocol.CAPABILITY_PHONE_APP,
+                CapabilityClient.FILTER_REACHABLE,
+            ).await().nodes
+        }.getOrNull().orEmpty()
 
-        // Fallback: Check all directly connected companion nodes (typically the paired phone)
-        try {
-            val allNodes = Tasks.await(nodeClient.connectedNodes)
-            allNodes.toSet()
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to get connected nodes: ${e.message}")
-            emptySet()
+        val nodes = capNodes.ifEmpty {
+            runCatching { nodeClient.connectedNodes.await().toSet() }.getOrElse { emptySet() }
         }
+        repository.setPhoneConnected(nodes.isNotEmpty())
+        nodes
     }
 
-    /**
-     * Dispatches PlaybackCommand to connected phone
-     */
-    suspend fun sendCommandToPhone(command: PlaybackCommand): Boolean = withContext(Dispatchers.IO) {
-        try {
-            val nodes = getConnectedPhoneNodes()
-            if (nodes.isEmpty()) {
-                Log.w(TAG, "sendCommandToPhone: No connected phone found")
-                return@withContext false
-            }
-
-            val payload = json.encodeToString(command).toByteArray(Charsets.UTF_8)
-            for (node in nodes) {
-                Tasks.await(messageClient.sendMessage(node.id, WearableProtocol.PATH_COMMAND, payload))
-            }
-            true
-        } catch (e: Exception) {
-            Log.e(TAG, "sendCommandToPhone failed: ${e.message}")
-            false
-        }
+    suspend fun refreshPhoneConnection(): Boolean {
+        return getConnectedPhoneNodes().isNotEmpty()
     }
 
-    /**
-     * Requests immediate playback state synchronization from paired phone
-     */
-    suspend fun requestPlaybackStateFromPhone(): Boolean = withContext(Dispatchers.IO) {
-        try {
-            val nodes = getConnectedPhoneNodes()
-            if (nodes.isEmpty()) return@withContext false
-
-            for (node in nodes) {
-                Tasks.await(messageClient.sendMessage(node.id, WearableProtocol.PATH_PLAYBACK_REQUEST, byteArrayOf()))
+    suspend fun sendCommand(command: PlaybackCommand): Boolean = withContext(Dispatchers.IO) {
+        val nodes = getConnectedPhoneNodes()
+        if (nodes.isEmpty()) return@withContext false
+        val bytes = json.encodeToString(command).toByteArray(Charsets.UTF_8)
+        var sent = false
+        for (node in nodes) {
+            runCatching {
+                messageClient.sendMessage(node.id, WearableProtocol.PATH_COMMAND, bytes).await()
+                sent = true
             }
-            true
-        } catch (e: Exception) {
-            Log.e(TAG, "requestPlaybackStateFromPhone failed: ${e.message}")
-            false
         }
+        sent
     }
 
-    /**
-     * Requests dynamic Quick Mix and library tracks from paired phone
-     */
-    suspend fun requestQuickMixFromPhone(): Boolean = withContext(Dispatchers.IO) {
-        try {
-            val nodes = getConnectedPhoneNodes()
-            if (nodes.isEmpty()) return@withContext false
+    suspend fun requestFullState(): Boolean = sendEmptyMessage(WearableProtocol.PATH_STATE_REQUEST)
 
-            for (node in nodes) {
-                Tasks.await(messageClient.sendMessage(node.id, WearableProtocol.PATH_QUICK_MIX_REQUEST, byteArrayOf()))
+    suspend fun requestPlaylists(): Boolean = sendEmptyMessage(WearableProtocol.PATH_PLAYLISTS_REQUEST)
+
+    suspend fun requestPlaylistTracks(playlistId: String): Boolean = withContext(Dispatchers.IO) {
+        val nodes = getConnectedPhoneNodes()
+        if (nodes.isEmpty()) return@withContext false
+        val bytes = json.encodeToString(WearPlaylistTracksRequest(playlistId)).toByteArray(Charsets.UTF_8)
+        var sent = false
+        for (node in nodes) {
+            runCatching {
+                messageClient.sendMessage(node.id, WearableProtocol.PATH_PLAYLIST_TRACKS_REQUEST, bytes).await()
+                sent = true
             }
-            true
-        } catch (e: Exception) {
-            Log.e(TAG, "requestQuickMixFromPhone failed: ${e.message}")
-            false
         }
+        sent
     }
 
-    /**
-     * Requests synced Playlists & Radios chosen on the phone app
-     */
-    suspend fun requestPlaylistsFromPhone(): Boolean = withContext(Dispatchers.IO) {
-        try {
-            val nodes = getConnectedPhoneNodes()
-            if (nodes.isEmpty()) return@withContext false
-
-            for (node in nodes) {
-                Tasks.await(messageClient.sendMessage(node.id, WearableProtocol.PATH_PLAYLISTS_REQUEST, byteArrayOf()))
-            }
-            true
-        } catch (e: Exception) {
-            Log.e(TAG, "requestPlaylistsFromPhone failed: ${e.message}")
-            false
-        }
-    }
-
-    /**
-     * Requests tracks for a specific playlist from the phone
-     */
-    suspend fun requestPlaylistTracksFromPhone(playlistId: String): Boolean = withContext(Dispatchers.IO) {
-        try {
-            val nodes = getConnectedPhoneNodes()
-            if (nodes.isEmpty()) return@withContext false
-
-            val payload = json.encodeToString(WearPlaylistTracksRequest(playlistId)).toByteArray(Charsets.UTF_8)
-            for (node in nodes) {
-                Tasks.await(messageClient.sendMessage(node.id, WearableProtocol.PATH_PLAYLIST_TRACKS_REQUEST, payload))
-            }
-            true
-        } catch (e: Exception) {
-            Log.e(TAG, "requestPlaylistTracksFromPhone failed: ${e.message}")
-            false
-        }
-    }
-
-    /**
-     * Commands phone to play an entire playlist
-     */
-    suspend fun playPlaylistOnPhone(playlistId: String): Boolean = sendCommandToPhone(
-        PlaybackCommand(
-            action = PlaybackCommand.Action.PLAY_PLAYLIST,
-            playlistId = playlistId
+    suspend fun requestLyrics(
+        songId: String,
+        title: String,
+        artist: String,
+        album: String? = null,
+        durationSec: Int? = null,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val nodes = getConnectedPhoneNodes()
+        if (nodes.isEmpty()) return@withContext false
+        val req = WearLyricsRequest(
+            songId = songId,
+            title = title,
+            artist = artist,
+            album = album,
+            durationSec = durationSec,
         )
-    )
-
-    /**
-     * Commands phone to start a specific radio or mix
-     */
-    suspend fun playRadioOnPhone(radioId: String): Boolean = sendCommandToPhone(
-        PlaybackCommand(
-            action = PlaybackCommand.Action.PLAY_RADIO,
-            radioId = radioId
-        )
-    )
-
-    /**
-     * Sends diagnostic ping to phone and awaits delivery
-     */
-    suspend fun sendPing(): Boolean = withContext(Dispatchers.IO) {
-        try {
-            val nodes = getConnectedPhoneNodes()
-            if (nodes.isEmpty()) return@withContext false
-
-            for (node in nodes) {
-                Tasks.await(messageClient.sendMessage(node.id, WearableProtocol.PATH_PING, byteArrayOf()))
+        val bytes = json.encodeToString(req).toByteArray(Charsets.UTF_8)
+        var sent = false
+        for (node in nodes) {
+            runCatching {
+                messageClient.sendMessage(node.id, WearableProtocol.PATH_LYRICS_REQUEST, bytes).await()
+                sent = true
             }
-            true
-        } catch (e: Exception) {
-            Log.e(TAG, "sendPing failed: ${e.message}")
-            false
         }
+        sent
     }
 
-    /**
-     * Requests auth credentials from paired phone
-     */
-    /**
-     * Sends request to phone to resolve a playable HTTP/HTTPS stream URL for [songId].
-     */
-    suspend fun requestStreamResolveFromPhone(
+    suspend fun resolveStream(
         songId: String,
         title: String = "",
         artist: String = "",
-        timeoutMs: Long = 8000L
+        timeoutMs: Long = 10_000L,
     ): WearStreamResolveResponse? = withContext(Dispatchers.IO) {
+        val nodes = getConnectedPhoneNodes()
+        if (nodes.isEmpty()) {
+            Log.w(TAG, "No phone connected to resolve stream for $songId")
+            return@withContext null
+        }
+
+        val requestId = UUID.randomUUID().toString()
+        val deferred = CompletableDeferred<WearStreamResolveResponse>()
+        pendingStreamResolutions[requestId] = deferred
+
+        val req = WearStreamResolveRequest(
+            requestId = requestId,
+            songId = songId,
+            title = title,
+            artist = artist,
+        )
+        val bytes = json.encodeToString(req).toByteArray(Charsets.UTF_8)
+
         try {
-            val nodes = getConnectedPhoneNodes()
-            if (nodes.isEmpty()) {
-                Log.w(TAG, "No phone node connected to resolve stream for $songId")
-                return@withContext null
-            }
-
-            val req = WearStreamResolveRequest(songId = songId, title = title, artist = artist)
-            val payload = json.encodeToString(req).toByteArray(Charsets.UTF_8)
-            val deferred = kotlinx.coroutines.CompletableDeferred<WearStreamResolveResponse>()
-            pendingStreamResolutions[songId] = deferred
-
             for (node in nodes) {
-                Tasks.await(messageClient.sendMessage(node.id, WearableProtocol.PATH_STREAM_RESOLVE_REQUEST, payload))
+                runCatching {
+                    messageClient.sendMessage(node.id, WearableProtocol.PATH_STREAM_RESOLVE_REQUEST, bytes).await()
+                }
             }
-
-            kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
-                deferred.await()
-            }.also {
-                pendingStreamResolutions.remove(songId)
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "requestStreamResolveFromPhone failed for $songId: ${e.message}")
-            pendingStreamResolutions.remove(songId)
-            null
+            withTimeoutOrNull(timeoutMs) { deferred.await() }
+        } finally {
+            pendingStreamResolutions.remove(requestId)
         }
     }
 
-    companion object {
-        val pendingStreamResolutions = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<WearStreamResolveResponse>>()
-
-        fun onStreamResolveResponseReceived(response: WearStreamResolveResponse) {
-            pendingStreamResolutions[response.songId]?.complete(response)
-        }
+    fun onStreamResolveResponse(response: WearStreamResolveResponse) {
+        pendingStreamResolutions[response.requestId]?.complete(response)
     }
 
-    suspend fun requestAuthFromPhone(): Boolean = withContext(Dispatchers.IO) {
-        try {
-            val nodes = getConnectedPhoneNodes()
-            if (nodes.isEmpty()) return@withContext false
-
-            for (node in nodes) {
-                Tasks.await(messageClient.sendMessage(node.id, WearableProtocol.PATH_AUTH_REQUEST, byteArrayOf()))
+    private suspend fun sendEmptyMessage(path: String): Boolean = withContext(Dispatchers.IO) {
+        val nodes = getConnectedPhoneNodes()
+        if (nodes.isEmpty()) return@withContext false
+        var sent = false
+        for (node in nodes) {
+            runCatching {
+                messageClient.sendMessage(node.id, path, byteArrayOf()).await()
+                sent = true
             }
-            true
-        } catch (e: Exception) {
-            Log.e(TAG, "requestAuthFromPhone failed: ${e.message}")
-            false
         }
+        sent
     }
 }

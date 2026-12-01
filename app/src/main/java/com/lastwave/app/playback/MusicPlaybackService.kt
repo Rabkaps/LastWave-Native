@@ -138,7 +138,6 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
     @Inject lateinit var themeRepository: ThemeRepository
     @Inject lateinit var artworkRepository: com.lastwave.app.data.artwork.ArtworkRepository
     @Inject lateinit var androidAutoLibrary: AndroidAutoMediaLibrary
-    @Inject lateinit var phoneWearableBridge: com.lastwave.app.sync.PhoneWearableBridge
     @Inject lateinit var lyricsRepository: com.lastwave.app.data.lyrics.LyricsRepository
     @Inject lateinit var trackLikeController: TrackLikeController
     @Inject lateinit var playlistRepository: PlaylistRepository
@@ -399,7 +398,6 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
                 publishWaveWidget(musicPlayer.state.value, force = true)
             }
         }
-        phoneWearableBridge.startSync(scope)
         startDetector()
     }
 

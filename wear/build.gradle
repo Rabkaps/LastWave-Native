@@ -13,8 +13,8 @@ android {
         applicationId 'com.lastwave.app'
         minSdk 30
         targetSdk 35
-        versionCode 1
-        versionName '1.0.0'
+        versionCode 3
+        versionName '2.0.1'
 
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
@@ -23,7 +23,13 @@ android {
         release {
             minifyEnabled true
             shrinkResources true
+            signingConfig signingConfigs.debug
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+        rawRelease {
+            initWith release
+            minifyEnabled false
+            shrinkResources false
         }
         debug {
             debuggable true
@@ -38,15 +44,39 @@ android {
     buildFeatures {
         compose true
     }
+
+    lint {
+        checkReleaseBuilds false
+        abortOnError false
+        ignoreWarnings true
+    }
+
+    testOptions {
+        unitTests {
+            includeAndroidResources = true
+            returnDefaultValues = true
+        }
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+    }
 }
 
 dependencies {
     implementation project(':core')
 
-    // Wear OS Compose & Material 3
+    // Wear OS Compose & Material 3 Expressive
+    implementation platform(libs.androidx.compose.bom)
     implementation libs.androidx.wear.compose.foundation
     implementation libs.androidx.wear.compose.material3
     implementation libs.androidx.wear.compose.navigation
+    implementation libs.androidx.wear.compose.ui.tooling
+    implementation libs.androidx.ui.tooling.preview
+    debugImplementation libs.androidx.ui.tooling
+    implementation libs.androidx.material.icons.extended
 
     // Wear OS Tiles & Complications
     implementation libs.androidx.wear.tiles
@@ -56,16 +86,21 @@ dependencies {
     // Wearable Data Layer (Sync with Phone)
     implementation libs.play.services.wearable
 
-    // Media3 ExoPlayer (Playback & Lossless Decoding)
+    // Media3 ExoPlayer (Standalone Watch Playback & Chunked Streaming)
     implementation libs.media3.exoplayer
     implementation libs.media3.exoplayer.dash
     implementation libs.media3.exoplayer.hls
     implementation libs.media3.session
     implementation libs.media3.datasource
-    implementation libs.media3.ui
+    implementation libs.media3.datasource.okhttp
+    implementation libs.okhttp.core
 
-    // Image Loading
+    // Image Loading & Dynamic Palette
     implementation libs.coil.compose
+    implementation libs.androidx.palette
+
+    // Storage & Preferences
+    implementation libs.datastore.preferences
 
     // Architecture & Lifecycle
     implementation libs.androidx.core.ktx
@@ -76,5 +111,11 @@ dependencies {
 
     // Coroutines & Serialization
     implementation libs.kotlinx.coroutines.android
+    implementation libs.kotlinx.coroutines.play.services
     implementation libs.kotlinx.serialization.json
+
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.18'
+    testImplementation 'androidx.compose.ui:ui-test-junit4'
+    debugImplementation 'androidx.compose.ui:ui-test-manifest'
 }

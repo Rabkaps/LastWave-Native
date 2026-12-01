@@ -282,12 +282,7 @@ internal fun getTargetSectionIndex(settingId: String?): Int {
         }
         SettingsTab.YOUTUBE -> if (entry.section == "Liked Songs") 1 else 0
         SettingsTab.SPOTIFY -> 0
-        SettingsTab.WEAR_OS -> when (entry.section) {
-            "Sync & Communication" -> 1
-            "Wear OS Features" -> 2
-            "Installation & Setup Guide" -> 3
-            else -> 0
-        }
+        SettingsTab.WEAR_OS -> if (entry.section == "Sync") 1 else 0
         SettingsTab.LIBRARY -> when (entry.section) {
             "Content" -> 1
             "Imports", "Imports & Addons", "Modules & Addons" -> 2

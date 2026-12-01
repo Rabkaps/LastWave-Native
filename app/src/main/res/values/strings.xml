@@ -1133,8 +1133,8 @@
     <string name="set_cat_appear_sub">Themes, Colors, Artwork, Lyrics</string>
     <string name="set_cat_yt">YouTube &amp; Sync</string>
     <string name="set_cat_yt_sub">Account connection, 24/7 Library sync, Channels, History</string>
-    <string name="set_cat_wear">Wear OS Watch</string>
-    <string name="set_cat_wear_sub">Connected smartwatches, Playlists &amp; Radios sync, Real-time playback bridge</string>
+    <string name="set_cat_wear">Wear OS</string>
+    <string name="set_cat_wear_sub">Connected watch, synced playlists, cache limit</string>
     <string name="set_cat_spotify">Spotify</string>
     <string name="set_cat_spotify_sub">Account connection, Canvas, Playlist imports &amp; Liked Songs sync</string>
     <string name="set_cat_scrobblers">Scrobblers</string>

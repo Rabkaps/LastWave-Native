@@ -1322,10 +1322,8 @@ class SettingsPreferences @Inject constructor(
         val DEFAULT_WATCH_SYNCED_PLAYLIST_IDS = setOf(
             "liked_songs",
             "local_songs",
-            "radio_supermix",
-            "radio_infinite",
-            "radio_chill",
-            "radio_energy"
+            "downloaded_songs",
+            "radio_mix"
         )
     }
 

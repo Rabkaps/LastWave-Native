@@ -1182,56 +1182,33 @@ object SettingsSearchIndex {
             )
 
             // ==========================================
-            // TAB: WEAR OS WATCH
+            // TAB: WEAR OS
             // ==========================================
             add(
                 SettingsEntry(
                     id = "wear.devices",
-                    title = "Wear OS Connected Watches",
-                    subtitle = "Manage connected smartwatches, Bluetooth / Wi-Fi node status, and bidirectional sync",
-                    keywords = listOf(
-                        "wear", "wear os", "watch", "smartwatch", "galaxy watch", "pixel watch",
-                        "bluetooth", "connected watch", "wearable", "wear sync"
-                    ),
+                    title = "Connected watch",
+                    subtitle = "View paired Wear OS watch status and sync",
+                    keywords = listOf("wear", "wear os", "watch", "smartwatch", "galaxy watch", "pixel watch"),
                     icon = Icons.Filled.Watch,
                     iconContainer = { MaterialTheme.colorScheme.primaryContainer },
                     iconTint = { MaterialTheme.colorScheme.onPrimaryContainer },
                     parentTab = SettingsTab.WEAR_OS,
-                    section = "Connected Smartwatches",
+                    section = "Watch",
                     type = EntryType.ACTION,
                 )
             )
             add(
                 SettingsEntry(
                     id = "wear.sync",
-                    title = "Wear OS Live Sync",
-                    subtitle = "Real-time sync of track playback, album art, position, and auth credentials to watch",
-                    keywords = listOf(
-                        "wear sync", "watch sync", "sync now", "push to watch", "wearable sync",
-                        "playback sync", "smartwatch companion", "remote sync"
-                    ),
+                    title = "Watch playlists & cache",
+                    subtitle = "Choose synced playlists, watch cache limit, or sync now",
+                    keywords = listOf("wear sync", "watch sync", "watch cache", "watch playlists"),
                     icon = Icons.Filled.CloudSync,
                     iconContainer = { MaterialTheme.colorScheme.secondaryContainer },
                     iconTint = { MaterialTheme.colorScheme.onSecondaryContainer },
                     parentTab = SettingsTab.WEAR_OS,
-                    section = "Sync & Communication",
-                    type = EntryType.ACTION,
-                )
-            )
-            add(
-                SettingsEntry(
-                    id = "wear.features",
-                    title = "Wear OS Features & Standalone Playback",
-                    subtitle = "Wrist remote control, rotary crown volume, synced lyrics, and standalone streaming",
-                    keywords = listOf(
-                        "rotary crown", "wrist remote", "standalone watch", "watch earbuds", "watch lyrics",
-                        "bezel", "crown volume", "galaxy watch crown"
-                    ),
-                    icon = Icons.Filled.VolumeUp,
-                    iconContainer = { MaterialTheme.colorScheme.tertiaryContainer },
-                    iconTint = { MaterialTheme.colorScheme.onTertiaryContainer },
-                    parentTab = SettingsTab.WEAR_OS,
-                    section = "Wear OS Features",
+                    section = "Sync",
                     type = EntryType.ACTION,
                 )
             )
