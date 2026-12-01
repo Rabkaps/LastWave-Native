@@ -393,6 +393,21 @@ android {
         ignoreWarnings true
     }
 
+    if (providers.gradleProperty("androidTv").orNull.toBoolean()) {
+        sourceSets {
+            main {
+                java.srcDir("src/tv/java")
+                res.srcDir("src/tv/res")
+            }
+            test {
+                java.srcDir("src/testTv/java")
+            }
+            ["debug", "release", "rawRelease"].each { name ->
+                getByName(name).manifest.srcFile("src/tv/AndroidManifest.xml")
+            }
+        }
+    }
+
     testOptions {
         unitTests.returnDefaultValues = true
     }
@@ -453,6 +468,7 @@ dependencies {
     implementation libs.androidx.profileinstaller
 
     implementation 'androidx.media3:media3-exoplayer:1.9.0'
+    implementation 'androidx.car.app:app:1.7.0'
     implementation 'androidx.media3:media3-datasource-okhttp:1.9.0'
     implementation 'androidx.media3:media3-exoplayer-hls:1.9.0'
     implementation 'androidx.media3:media3-exoplayer-dash:1.9.0'
